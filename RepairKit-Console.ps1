@@ -64,14 +64,31 @@ try {
         $selectedIds = @($session.Plan)
     } else {
         $open = Get-UnfinishedSession -OutputRoot $OutputRoot
-        if ($open -and (Confirm-Tech "An unfinished session ($($open.Ticket), $($open.State)) exists. Resume it instead?")) {
+        $resumeOpen = $false
+        if ($open) {
+            if ($Yes) {
+                Write-Host "Notice: an unfinished session exists (ticket '$($open.Ticket)', state $($open.State), $($open.Directory)). Not resuming it under -Yes; starting a new session." -ForegroundColor Yellow
+            } elseif (Confirm-Tech "An unfinished session ($($open.Ticket), $($open.State)) exists. Resume it instead?") {
+                $resumeOpen = $true
+            }
+        }
+        if ($resumeOpen) {
             $session = $open
+            Unregister-ResumeTask
             $selectedIds = @($session.Plan)
             $Resume = $session.Directory
         } else {
             $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket
             $session.ScanType = $Scan
             Save-RepairSession $session
+        }
+    }
+    if ($Resume) {
+        $findingsFile = Join-Path $session.Directory 'analysis.findings.json'
+        if (Test-Path -LiteralPath $findingsFile) {
+            $doc = Get-Content -LiteralPath $findingsFile -Raw | ConvertFrom-Json
+            $findings = @($doc.findings)
+            if ($doc.flags) { $flags = $doc.flags }
         }
     }
     Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder | Out-Null
@@ -99,13 +116,22 @@ try {
         $recommended = @(Get-RecommendedFixIds -Library $library -FindingKeys @($findings | ForEach-Object { $_.Key }))
         $candidates = @(@($recommended) + @($Fix) | Where-Object { $_ } | Select-Object -Unique)
         $selectedIds = @()
+        $knownCount = 0
         foreach ($id in $candidates) {
             $f = $library | Where-Object { $_.Id -eq $id } | Select-Object -First 1
             if (-not $f) { Write-Host "Unknown fix: $id" -ForegroundColor Red; continue }
+            $knownCount++
             $why = ''
-            try { $why = (& $f.Detect @{}).Why } catch { $why = "check failed: $($_.Exception.Message)" }
+            try {
+                $d = @(& $f.Detect @{}) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+                if ($d -and $d.ContainsKey('Why')) { $why = [string]$d['Why'] }
+            } catch { $why = "check failed: $($_.Exception.Message)" }
             if (Confirm-Tech ("Apply '{0}' (risk {1})? {2}" -f $f.Title, $f.Risk, $why)) { $selectedIds += $id }
         }
+    }
+    if (-not $Resume -and @($Fix).Count -gt 0 -and $knownCount -eq 0) {
+        Write-Host "None of the requested fixes exist: $(@($Fix) -join ', '). Use -ListFixes to see valid ids." -ForegroundColor Red
+        exit 1
     }
     if ($selectedIds.Count -eq 0) {
         Write-Host 'No fixes selected.' -ForegroundColor Yellow
@@ -118,14 +144,24 @@ try {
     $plan = @(Resolve-FixPlan -Library $library -SelectedIds $selectedIds)
 
     # ---- Safety gate ----
-    $gate = Test-SafetyGate -Flags $flags -OverrideReason $OverrideReason -Plan $plan
+    $hasFlags = (@(@($flags.BackupNow) + @($flags.Bench) | Where-Object { $_ }).Count -gt 0)
+    $effectiveOverride = $OverrideReason
+    $newOverride = [bool]$OverrideReason
+    if (-not $effectiveOverride -and $Resume -and $session.Override) { $effectiveOverride = [string]$session.Override }
+    $gate = Test-SafetyGate -Flags $flags -OverrideReason $effectiveOverride -Plan $plan
     if (-not $gate.Allowed) {
         Write-Host $gate.Reason -ForegroundColor Red
         if ($Yes) { exit 2 }
         $reason = Read-Host 'Type a reason to override (or press Enter to stop)'
         if (-not $reason) { exit 2 }
+        $effectiveOverride = $reason
+        $newOverride = $true
         $gate = Test-SafetyGate -Flags $flags -OverrideReason $reason -Plan $plan
-        $session.Override = $reason
+    }
+    if ($hasFlags -and $effectiveOverride -and $newOverride) {
+        $session.Override = $effectiveOverride
+        Save-RepairSession $session
+        Write-ActionLog -Session $session -Record @{ type = 'override'; reason = $effectiveOverride; locked = @($gate.LockedIds) }
     }
 
     # ---- Restore point ----

@@ -50,4 +50,21 @@ Describe 'Print.Spooler' {
         Mock Get-Service { [pscustomobject]@{ Name = 'Spooler'; Status = 'Running'; StartType = 'Automatic' } }
         (& $script:fix.Verify @{}).Passed | Should -BeTrue
     }
+    Context 'spool directory value missing (falls back to the system default)' {
+        BeforeEach {
+            Mock Get-ChildItem { @() }
+            Mock Get-Service { [pscustomobject]@{ Name = 'Spooler'; Status = 'Running'; StartType = 'Automatic' } }
+        }
+        It 'Detect and Verify do not throw when the key has no DefaultSpoolDirectory' {
+            Mock Get-ItemProperty { [pscustomobject]@{ Other = 1 } } -ParameterFilter { $Path -like '*Control\Print\Printers*' }
+            (& $script:fix.Detect @{}).Applies | Should -BeFalse
+            (& $script:fix.Verify @{}).Passed | Should -BeTrue
+            Should -Invoke Get-ChildItem -ParameterFilter { $LiteralPath -like '*System32\spool\PRINTERS' }
+        }
+        It 'Detect and Verify do not throw when the key is missing' {
+            Mock Get-ItemProperty { $null } -ParameterFilter { $Path -like '*Control\Print\Printers*' }
+            (& $script:fix.Detect @{}).Applies | Should -BeFalse
+            (& $script:fix.Verify @{}).Passed | Should -BeTrue
+        }
+    }
 }

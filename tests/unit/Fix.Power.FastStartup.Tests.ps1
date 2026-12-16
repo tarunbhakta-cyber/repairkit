@@ -11,6 +11,24 @@ Describe 'Power.FastStartup' {
         Mock Get-ItemProperty { [pscustomobject]@{ HiberbootEnabled = 0 } }
         (& $script:fix.Detect @{}).Applies | Should -BeFalse
     }
+    It 'does not throw and does not apply when the value is missing from the key' {
+        Mock Get-ItemProperty { [pscustomobject]@{ Other = 1 } }
+        $r = & $script:fix.Detect @{}
+        $r.Applies | Should -BeFalse
+        $r.Why | Should -Not -BeNullOrEmpty
+    }
+    It 'does not throw and does not apply when the key is missing' {
+        Mock Get-ItemProperty { $null }
+        (& $script:fix.Detect @{}).Applies | Should -BeFalse
+    }
+    It 'fails verification with a readable detail when the value is missing' {
+        Mock Get-ItemProperty { [pscustomobject]@{ Other = 1 } }
+        $r = & $script:fix.Verify @{}
+        $r.Passed | Should -BeFalse
+        $r.Detail | Should -Match 'not set'
+        Mock Get-ItemProperty { $null }
+        (& $script:fix.Verify @{}).Passed | Should -BeFalse
+    }
     It 'sets HiberbootEnabled to 0' {
         Mock Set-ItemProperty { }
         & $script:fix.Steps[0].Run @{}

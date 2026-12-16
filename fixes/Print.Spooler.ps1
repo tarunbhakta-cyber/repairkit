@@ -9,7 +9,9 @@
     Detect = { param($Ctx)
         $svc = Get-Service -Name 'Spooler' -ErrorAction SilentlyContinue
         if (-not $svc) { return @{ Applies = $false; Why = 'The Print Spooler service is not present.' } }
-        $dir = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue).DefaultSpoolDirectory
+        $dir = $null
+        $pp = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue
+        if ($pp -and $pp.PSObject.Properties['DefaultSpoolDirectory']) { $dir = $pp.DefaultSpoolDirectory }
         if (-not $dir) { $dir = Join-Path $env:SystemRoot 'System32\spool\PRINTERS' }
         $stuck = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.SPL', '.SHD' -and $_.LastWriteTime -lt (Get-Date).AddMinutes(-10) })
         $reasons = @()
@@ -23,7 +25,9 @@
     Steps = @(
         @{ Name = 'Restart print spooler and clear stuck jobs'; Run = { param($Ctx)
             Stop-Service -Name 'Spooler' -Force -ErrorAction Stop
-            $dir = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue).DefaultSpoolDirectory
+            $dir = $null
+        $pp = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue
+        if ($pp -and $pp.PSObject.Properties['DefaultSpoolDirectory']) { $dir = $pp.DefaultSpoolDirectory }
             if (-not $dir) { $dir = Join-Path $env:SystemRoot 'System32\spool\PRINTERS' }
             Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.Extension -in '.SPL', '.SHD' } |
@@ -35,7 +39,9 @@
     )
     Verify = { param($Ctx)
         $svc = Get-Service -Name 'Spooler' -ErrorAction SilentlyContinue
-        $dir = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue).DefaultSpoolDirectory
+        $dir = $null
+        $pp = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue
+        if ($pp -and $pp.PSObject.Properties['DefaultSpoolDirectory']) { $dir = $pp.DefaultSpoolDirectory }
         if (-not $dir) { $dir = Join-Path $env:SystemRoot 'System32\spool\PRINTERS' }
         $stuck = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.SPL', '.SHD' -and $_.LastWriteTime -lt (Get-Date).AddMinutes(-10) })
         $ok = $svc -and [string]$svc.Status -eq 'Running' -and [string]$svc.StartType -eq 'Automatic' -and $stuck.Count -eq 0

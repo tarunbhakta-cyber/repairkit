@@ -7,8 +7,11 @@
     MaxMinutes = 1
     Triggers = @('^kp41-shutdown-hang$')
     Detect = { param($Ctx)
-        $v = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -ErrorAction SilentlyContinue).HiberbootEnabled
+        $p = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -ErrorAction SilentlyContinue
+        $v = $null
+        if ($p -and $p.PSObject.Properties['HiberbootEnabled']) { $v = $p.HiberbootEnabled }
         if ($v -eq 1) { @{ Applies = $true; Why = 'Fast Startup is turned on.' } }
+        elseif ($null -eq $v) { @{ Applies = $false; Why = 'Fast Startup setting is not present.' } }
         else { @{ Applies = $false; Why = 'Fast Startup is already off.' } }
     }
     Snapshot = { param($Ctx)
@@ -20,7 +23,9 @@
         } }
     )
     Verify = { param($Ctx)
-        $v = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -ErrorAction SilentlyContinue).HiberbootEnabled
-        @{ Passed = ($v -eq 0); Detail = "HiberbootEnabled is $v." }
+        $p = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -ErrorAction SilentlyContinue
+        $v = $null
+        if ($p -and $p.PSObject.Properties['HiberbootEnabled']) { $v = $p.HiberbootEnabled }
+        @{ Passed = ($v -eq 0); Detail = $(if ($null -eq $v) { 'HiberbootEnabled is not set.' } else { "HiberbootEnabled is $v." }) }
     }
 }
