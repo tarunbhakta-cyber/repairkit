@@ -35,16 +35,27 @@ function New-RepairSession {
 function Save-RepairSession {
     [CmdletBinding()]
     param([Parameter(Mandatory, Position = 0)]$Session)
-    $path = Join-Path $Session.Directory 'session.json'
+    # .NET paths must be absolute; resolve the PowerShell path against the PowerShell location.
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $Session.Directory 'session.json'))
     $tmp = "$path.tmp"
     ConvertTo-Json -InputObject $Session -Depth 10 | Set-Content -LiteralPath $tmp -Encoding UTF8
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    if (Test-Path -LiteralPath $path) {
+        # A null backup name fails on Windows PowerShell 5.1, so Replace gets an explicit backup that is removed afterwards.
+        $bak = "$path.bak"
+        [System.IO.File]::Replace($tmp, $path, $bak)
+        Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+    } else {
+        [System.IO.File]::Move($tmp, $path)
+    }
 }
 
 function Read-RepairSession {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Directory)
-    $data = Get-Content -LiteralPath (Join-Path $Directory 'session.json') -Raw | ConvertFrom-Json
+    $path = Join-Path $Directory 'session.json'
+    # A crash between writing the tmp file and the swap leaves only session.json.tmp; it holds the newest state.
+    if (-not (Test-Path -LiteralPath $path) -and (Test-Path -LiteralPath "$path.tmp")) { $path = "$path.tmp" }
+    $data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     foreach ($name in 'Plan', 'Results', 'Attention') {
         $data.$name = @($data.$name | Where-Object { $null -ne $_ })
     }
@@ -56,7 +67,7 @@ function Get-UnfinishedSession {
     param([Parameter(Mandatory)][string]$OutputRoot)
     if (-not (Test-Path -LiteralPath $OutputRoot)) { return $null }
     $candidates = foreach ($d in Get-ChildItem -LiteralPath $OutputRoot -Directory -ErrorAction SilentlyContinue) {
-        if (Test-Path -LiteralPath (Join-Path $d.FullName 'session.json')) {
+        if ((Test-Path -LiteralPath (Join-Path $d.FullName 'session.json')) -or (Test-Path -LiteralPath (Join-Path $d.FullName 'session.json.tmp'))) {
             try { Read-RepairSession -Directory $d.FullName } catch { }
         }
     }
@@ -66,8 +77,9 @@ function Get-UnfinishedSession {
 function Write-ActionLog {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)][hashtable]$Record)
-    $Record['time'] = (Get-Date).ToString('o')
-    $line = ConvertTo-Json -InputObject $Record -Compress -Depth 5
+    $rec = $Record.Clone()
+    $rec['time'] = (Get-Date).ToString('o')
+    $line = ConvertTo-Json -InputObject $rec -Compress -Depth 5
     Add-Content -LiteralPath (Join-Path $Session.Directory 'actions.jsonl') -Value $line -Encoding UTF8
 }
 
@@ -78,7 +90,8 @@ function Register-ResumeTask {
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     $principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Administrators' -RunLevel Highest
-    Register-ScheduledTask -TaskName 'RepairKit-Resume' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName 'RepairKit-Resume' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 }
 
 function Unregister-ResumeTask {

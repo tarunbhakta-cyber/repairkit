@@ -27,6 +27,22 @@ Describe 'Repair session' {
         $open.State = 'PendingReboot'; Save-RepairSession $open
         (Get-UnfinishedSession -OutputRoot $root).Ticket | Should -Be 'open'
     }
+    It 'reads the tmp file when session.json is missing after a crash' {
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'crash'
+        $s.State = 'Running'
+        Save-RepairSession -Session $s
+        Rename-Item -LiteralPath (Join-Path $s.Directory 'session.json') -NewName 'session.json.tmp'
+        $r = Read-RepairSession -Directory $s.Directory
+        $r.Ticket | Should -Be 'crash'
+        $r.State | Should -Be 'Running'
+    }
+    It 'leaves no tmp file behind and keeps the latest save' {
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'twice'
+        $s.State = 'Running'; Save-RepairSession -Session $s
+        $s.State = 'Completed'; Save-RepairSession -Session $s
+        Test-Path (Join-Path $s.Directory 'session.json.tmp') | Should -BeFalse
+        (Read-RepairSession -Directory $s.Directory).State | Should -Be 'Completed'
+    }
     It 'returns null when nothing is unfinished' {
         Get-UnfinishedSession -OutputRoot (Join-Path $TestDrive 'empty') | Should -BeNullOrEmpty
     }
@@ -39,18 +55,30 @@ Describe 'Repair session' {
         ($lines[1] | ConvertFrom-Json).result | Should -Be 'Failed'
         ($lines[0] | ConvertFrom-Json).time | Should -Not -BeNullOrEmpty
     }
+    It 'does not add time to the caller hashtable' {
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'nomut'
+        $rec = @{ fix = 'A.One'; step = 'z'; result = 'Completed' }
+        Write-ActionLog -Session $s -Record $rec
+        $rec.ContainsKey('time') | Should -BeFalse
+    }
 }
 
 Describe 'Resume task' {
     It 'registers an elevated at-logon task that resumes this session' {
+        # Only Register-ScheduledTask is mocked. The New-ScheduledTask* builders run for real (in-memory objects only).
         Mock Register-ScheduledTask -ModuleName Session { }
-        # Builders delegate to the real ScheduledTasks cmdlets so the typed CIM objects bind to the mocked Register-ScheduledTask.
-        Mock New-ScheduledTaskAction -ModuleName Session { param($Execute, $Argument) & (Get-Command New-ScheduledTaskAction -Module ScheduledTasks) -Execute $Execute -Argument $Argument }
-        Mock New-ScheduledTaskTrigger -ModuleName Session { & (Get-Command New-ScheduledTaskTrigger -Module ScheduledTasks) -AtLogOn }
-        Mock New-ScheduledTaskPrincipal -ModuleName Session { & (Get-Command New-ScheduledTaskPrincipal -Module ScheduledTasks) -GroupId 'BUILTIN\Administrators' -RunLevel Highest }
         $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'resume'
         Register-ResumeTask -Session $s -LauncherPath 'E:\RepairKit\RepairKit-Console.ps1'
-        Should -Invoke New-ScheduledTaskAction -ModuleName Session -ParameterFilter { $Argument -match '-Resume' -and $Argument -match [regex]::Escape($s.Directory) }
-        Should -Invoke Register-ScheduledTask -ModuleName Session -ParameterFilter { $TaskName -eq 'RepairKit-Resume' }
+        Should -Invoke Register-ScheduledTask -ModuleName Session -Times 1 -Exactly -ParameterFilter {
+            $TaskName -eq 'RepairKit-Resume' -and
+            $Action.Execute -eq 'powershell.exe' -and
+            $Action.Arguments -match '-Resume' -and
+            $Action.Arguments -match [regex]::Escape($s.Directory) -and
+            $Trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and
+            $Principal.RunLevel -eq 'Highest' -and
+            $Principal.GroupId -match 'Administrators' -and
+            $Settings.DisallowStartIfOnBatteries -eq $false -and
+            $Settings.StopIfGoingOnBatteries -eq $false
+        }
     }
 }
