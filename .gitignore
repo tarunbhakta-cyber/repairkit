@@ -1,0 +1,7 @@
+diagnostic-output/
+output/
+*.tmp
+tools/*.iso
+tools/*.wim
+tools/*.esd
+.superpowers/
