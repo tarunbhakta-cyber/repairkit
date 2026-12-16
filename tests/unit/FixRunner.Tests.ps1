@@ -117,4 +117,68 @@ Describe 'Invoke-Fix' {
         $r.Status | Should -Be 'Failed'
         $r.Message | Should -Match 'wmi broken'
     }
+    It 'on resume, a Verify that throws fails the fix and runs no steps' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { throw 'verify broke' }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx) -StartStep 1
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Match 'Check failed'
+        $script:ran.Count | Should -Be 0
+    }
+    It 'rejects a negative StartStep before any step can run' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $false; Detail = '' } }
+        { Invoke-Fix -Fix $fix -Context (New-Ctx) -StartStep -1 } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
+        $script:ran.Count | Should -Be 0
+    }
+    It 'stops the ladder when a rollback fails, and does not run the next step' {
+        Mock Restore-Snapshot -ModuleName FixRunner { [pscustomobject]@{ Success = $false; Errors = @('denied') } }
+        $fix = New-Fix -Steps @(
+            @{ Name = 'breaks'; Run = { $script:ran.Add('breaks'); throw 'boom' } },
+            @{ Name = 'next'; Run = { $script:ran.Add('next') } }
+        ) -Verify { @{ Passed = $true; Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Match 'Rollback failed'
+        $r.Steps[0].RolledBack | Should -BeFalse
+        $r.Steps[0].Detail | Should -Match 'denied'
+        @($script:ran) | Should -Be @('breaks')
+    }
+    It 'stops the ladder when Restore-Snapshot itself throws' {
+        Mock Restore-Snapshot -ModuleName FixRunner { throw 'restore exploded' }
+        $fix = New-Fix -Steps @(
+            @{ Name = 'breaks'; Run = { $script:ran.Add('breaks'); throw 'boom' } },
+            @{ Name = 'next'; Run = { $script:ran.Add('next') } }
+        ) -Verify { @{ Passed = $true; Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Match 'Rollback failed'
+        @($script:ran) | Should -Be @('breaks')
+    }
+    It 'does not treat a Verify emitting two failing hashtables as Fixed' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { 'noise'; @{ Passed = $false; Detail = 'first' }; @{ Passed = $false; Detail = 'second' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Failed'
+    }
+    It 'pauses for a reboot even when the step also writes stray output' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'reboot'; Run = { 'noise'; @{ NeedsReboot = $true } } },
+            @{ Name = 'after'; Run = { $script:ran.Add('after') } }
+        ) -Verify { @{ Passed = $true; Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'PendingReboot'
+        $r.NextStep | Should -Be 1
+        $script:ran.Count | Should -Be 0
+    }
+    It 'fails when Detect returns a non-hashtable' {
+        $fix = New-Fix -Detect { 'yes' } -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Be 'Check failed: Detect returned an invalid result'
+        $script:ran.Count | Should -Be 0
+    }
+    It 'does not run a step whose When returns a non-boolean' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; When = { 'yes' }; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $false; Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Steps[0].Status | Should -Be 'Skipped'
+        $script:ran.Count | Should -Be 0
+    }
 }

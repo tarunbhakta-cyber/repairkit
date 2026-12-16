@@ -52,7 +52,7 @@ function New-Snapshot {
                 $copy = $null
                 if ($exists) {
                     $copy = Join-Path $dir ([guid]::NewGuid().ToString('N') + '.bak')
-                    Copy-Item -LiteralPath $item.Path -Destination $copy -Force
+                    Copy-Item -LiteralPath $item.Path -Destination $copy -Force -ErrorAction Stop
                 }
                 [pscustomobject]@{ Type = 'File'; Path = $item.Path; Exists = $exists; Copy = $copy }
             }

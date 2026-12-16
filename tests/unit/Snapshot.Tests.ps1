@@ -6,6 +6,17 @@ BeforeAll {
 }
 AfterAll { Remove-Item -Path 'HKCU:\Software\RepairKitTest' -Recurse -Force -ErrorAction SilentlyContinue }
 
+Describe 'File snapshot backup' {
+    It 'throws when a File item cannot be backed up' {
+        $src = Join-Path $TestDrive 'locked.txt'
+        Set-Content -LiteralPath $src -Value 'x'
+        $fs = [System.IO.File]::Open($src, 'Open', 'Read', 'None')
+        try {
+            { New-Snapshot -Directory $TestDrive -Name 'locked' -Items @(@{ Type = 'File'; Path = $src }) } | Should -Throw
+        } finally { $fs.Dispose() }
+    }
+}
+
 Describe 'Registry snapshot' {
     It 'restores a changed DWORD value' {
         New-ItemProperty -Path $script:key -Name 'Flag' -Value 1 -PropertyType DWord -Force | Out-Null

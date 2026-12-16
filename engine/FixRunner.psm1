@@ -15,12 +15,20 @@ function New-StepRecord {
     [pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail; RolledBack = $RolledBack; Seconds = [math]::Round($Seconds, 1) }
 }
 
+# A check scriptblock may emit stray output; its verdict is the last hashtable it emits.
+function Get-CheckHashtable {
+    param([object[]]$Output)
+    $hit = $null
+    foreach ($o in @($Output)) { if ($o -is [hashtable]) { $hit = $o } }
+    $hit
+}
+
 function Invoke-Fix {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Fix,
         [Parameter(Mandatory)][hashtable]$Context,
-        [int]$StartStep = 0
+        [ValidateRange(0, [int]::MaxValue)][int]$StartStep = 0
     )
     $result = [pscustomobject]@{
         Id = $Fix.Id; Title = $Fix.Title; Summary = $Fix.Summary
@@ -51,17 +59,16 @@ function Invoke-Fix {
 
     try {
         if ($StartStep -gt 0) {
-            # Resume: if the fix is already in place, nothing needs to run.
-            $resumeOk = $false
-            $resumeDetail = ''
-            try {
-                $v = & $Fix.Verify $Context
-                $resumeOk = [bool]$v.Passed
-                $resumeDetail = [string]$v.Detail
-            } catch { }
-            if ($resumeOk) { return (& $finish 'Fixed' $resumeDetail) }
+            # Resume: if the fix is already in place, nothing needs to run. A throwing Verify fails the fix.
+            $v = Get-CheckHashtable @(& $Fix.Verify $Context)
+            if ($null -ne $v -and ($v.Passed -is [bool]) -and $v.Passed) {
+                return (& $finish 'Fixed' ([string]$v.Detail))
+            }
         } else {
-            $d = & $Fix.Detect $Context
+            $d = Get-CheckHashtable @(& $Fix.Detect $Context)
+            if ($null -eq $d -or -not ($d.Applies -is [bool])) {
+                return (& $finish 'Failed' 'Check failed: Detect returned an invalid result')
+            }
             if (-not $d.Applies) { return (& $finish 'NotNeeded' ([string]$d.Why)) }
         }
         if ($Fix.ContainsKey('Precheck') -and $Fix.Precheck) {
@@ -82,7 +89,10 @@ function Invoke-Fix {
         $name = [string]$step.Name
         if ($step.ContainsKey('When') -and $step.When) {
             $applies = $false
-            try { $applies = [bool](& $step.When $Context) } catch { $applies = $false }
+            try {
+                $whenOut = @(& $step.When $Context)
+                $applies = ($whenOut.Count -gt 0) -and ($whenOut[-1] -is [bool]) -and [bool]$whenOut[-1]
+            } catch { $applies = $false }
             if (-not $applies) {
                 & $record (New-StepRecord $name 'Skipped' 'Not applicable on this PC.') @{ fix = $Fix.Id; step = $name; status = 'Skipped' }
                 continue
@@ -113,31 +123,48 @@ function Invoke-Fix {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $out = $null
         try {
-            $out = & $step.Run $Context
+            $out = @(& $step.Run $Context)
         } catch {
             $err = $_.Exception.Message
-            $rolled = $false
+            $sec = $sw.Elapsed.TotalSeconds
             if ($manifest) {
-                $rb = Restore-Snapshot -ManifestPath $manifest
-                $rolled = [bool]$rb.Success
-                if (-not $rb.Success) { $err += ' | Rollback errors: ' + ($rb.Errors -join '; ') }
+                $rbErrors = @()
+                try {
+                    $rb = Restore-Snapshot -ManifestPath $manifest
+                    if ($rb.Success) {
+                        & $record (New-StepRecord $name 'Failed' $err $true $sec) @{ fix = $Fix.Id; step = $name; status = 'Failed'; detail = $err; rolledBack = $true; seconds = $sec }
+                        continue
+                    }
+                    $rbErrors = @($rb.Errors)
+                } catch {
+                    $rbErrors = @($_.Exception.Message)
+                }
+                # The rollback did not complete, so the machine state is unknown: stop the ladder here.
+                $rbText = $rbErrors -join '; '
+                $detail = "$err | Rollback errors: $rbText"
+                & $record (New-StepRecord $name 'Failed' $detail $false $sec) @{ fix = $Fix.Id; step = $name; status = 'Failed'; detail = $detail; rolledBack = $false; seconds = $sec }
+                return (& $finish 'Failed' "Rollback failed after '$name': $rbText. Further steps were not run.")
             }
-            & $record (New-StepRecord $name 'Failed' $err $rolled $sw.Elapsed.TotalSeconds) @{ fix = $Fix.Id; step = $name; status = 'Failed'; detail = $err; rolledBack = $rolled; seconds = $sw.Elapsed.TotalSeconds }
+            & $record (New-StepRecord $name 'Failed' $err $false $sec) @{ fix = $Fix.Id; step = $name; status = 'Failed'; detail = $err; rolledBack = $false; seconds = $sec }
             continue
         }
         & $record (New-StepRecord $name 'Completed' '' $false $sw.Elapsed.TotalSeconds) @{ fix = $Fix.Id; step = $name; status = 'Completed'; seconds = $sw.Elapsed.TotalSeconds }
 
         $needsReboot = $false
-        foreach ($o in @($out)) { if ($o -is [hashtable] -and $o['NeedsReboot']) { $needsReboot = $true } }
+        foreach ($o in $out) { if ($o -is [hashtable] -and $o['NeedsReboot'] -is [bool] -and $o['NeedsReboot']) { $needsReboot = $true } }
         if ($needsReboot) {
             $result.NextStep = $i + 1
             return (& $finish 'PendingReboot' "Restart required after: $name")
         }
 
         try {
-            $v = & $Fix.Verify $Context
-            $lastDetail = [string]$v.Detail
-            if ($v.Passed) { return (& $finish 'Fixed' $lastDetail) }
+            $v = Get-CheckHashtable @(& $Fix.Verify $Context)
+            if ($null -eq $v) {
+                $lastDetail = 'Check failed: Verify returned an invalid result'
+            } else {
+                $lastDetail = [string]$v.Detail
+                if (($v.Passed -is [bool]) -and $v.Passed) { return (& $finish 'Fixed' $lastDetail) }
+            }
         } catch {
             $lastDetail = "Verification error: $($_.Exception.Message)"
         }
