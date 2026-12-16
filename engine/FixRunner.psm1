@@ -1,0 +1,148 @@
+Set-StrictMode -Version 2.0
+Import-Module (Join-Path $PSScriptRoot 'Snapshot.psm1')
+Import-Module (Join-Path $PSScriptRoot 'Session.psm1')
+
+function Invoke-ContextCallback {
+    param([hashtable]$Context, [string]$Name, [object[]]$Arguments = @())
+    if ($Context.ContainsKey($Name) -and $Context[$Name] -is [scriptblock]) {
+        $callback = $Context[$Name]
+        try { $null = & $callback @Arguments } catch { }
+    }
+}
+
+function New-StepRecord {
+    param([string]$Name, [string]$Status, [string]$Detail = '', [bool]$RolledBack = $false, [double]$Seconds = 0)
+    [pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail; RolledBack = $RolledBack; Seconds = [math]::Round($Seconds, 1) }
+}
+
+function Invoke-Fix {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Fix,
+        [Parameter(Mandatory)][hashtable]$Context,
+        [int]$StartStep = 0
+    )
+    $result = [pscustomobject]@{
+        Id = $Fix.Id; Title = $Fix.Title; Summary = $Fix.Summary
+        Status = 'Failed'; Message = ''; NextStep = 0
+        Steps = @(); StartedAt = (Get-Date).ToString('o'); FinishedAt = $null
+    }
+    $steps = New-Object System.Collections.Generic.List[object]
+    $steps_ = @($Fix.Steps)
+
+    # Ends the run: records the outcome, logs it and refreshes the customer report.
+    $finish = {
+        param([string]$Status, [string]$Message)
+        $result.Status = $Status
+        $result.Message = $Message
+        $result.Steps = $steps.ToArray()
+        $result.FinishedAt = (Get-Date).ToString('o')
+        Invoke-ContextCallback $Context 'Log' @(@{ fix = $Fix.Id; event = 'finish'; status = $Status; message = $Message })
+        Invoke-ContextCallback $Context 'OnReport'
+        $result
+    }
+    # Records one step outcome, logs it and refreshes the customer report.
+    $record = {
+        param($StepRecord, [hashtable]$LogRecord)
+        $steps.Add($StepRecord)
+        Invoke-ContextCallback $Context 'Log' @($LogRecord)
+        Invoke-ContextCallback $Context 'OnReport'
+    }
+
+    try {
+        if ($StartStep -gt 0) {
+            # Resume: if the fix is already in place, nothing needs to run.
+            $resumeOk = $false
+            $resumeDetail = ''
+            try {
+                $v = & $Fix.Verify $Context
+                $resumeOk = [bool]$v.Passed
+                $resumeDetail = [string]$v.Detail
+            } catch { }
+            if ($resumeOk) { return (& $finish 'Fixed' $resumeDetail) }
+        } else {
+            $d = & $Fix.Detect $Context
+            if (-not $d.Applies) { return (& $finish 'NotNeeded' ([string]$d.Why)) }
+        }
+        if ($Fix.ContainsKey('Precheck') -and $Fix.Precheck) {
+            $p = & $Fix.Precheck $Context
+            if (-not $p.Ok) { return (& $finish 'Skipped' ([string]$p.Reason)) }
+        }
+        if ($Fix.NeedsNet) {
+            $testNet = $Context['TestInternet']
+            if (-not (& $testNet)) { return (& $finish 'Skipped' 'No internet connection.') }
+        }
+    } catch {
+        return (& $finish 'Failed' "Check failed: $($_.Exception.Message)")
+    }
+
+    $lastDetail = 'No step resolved the problem.'
+    for ($i = $StartStep; $i -lt $steps_.Count; $i++) {
+        $step = $steps_[$i]
+        $name = [string]$step.Name
+        if ($step.ContainsKey('When') -and $step.When) {
+            $applies = $false
+            try { $applies = [bool](& $step.When $Context) } catch { $applies = $false }
+            if (-not $applies) {
+                & $record (New-StepRecord $name 'Skipped' 'Not applicable on this PC.') @{ fix = $Fix.Id; step = $name; status = 'Skipped' }
+                continue
+            }
+        }
+        if ($step.ContainsKey('Confirm') -and $step.Confirm) {
+            $confirm = $Context['Confirm']
+            $ok = $false
+            try { $ok = [bool](& $confirm "$($Fix.Title): $name") } catch { $ok = $false }
+            if (-not $ok) {
+                & $record (New-StepRecord $name 'Declined' 'Not approved by technician.') @{ fix = $Fix.Id; step = $name; status = 'Declined' }
+                continue
+            }
+        }
+
+        $manifest = $null
+        if ($Fix.ContainsKey('Snapshot') -and $Fix.Snapshot) {
+            try {
+                $items = @(& $Fix.Snapshot $Context)
+                $manifest = New-Snapshot -Directory $Context.SessionDirectory -Name "$($Fix.Id)-$i" -Items $items
+            } catch {
+                $detail = "Could not save current state, step not run: $($_.Exception.Message)"
+                & $record (New-StepRecord $name 'Failed' $detail) @{ fix = $Fix.Id; step = $name; status = 'Failed'; detail = $detail }
+                continue
+            }
+        }
+
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $out = $null
+        try {
+            $out = & $step.Run $Context
+        } catch {
+            $err = $_.Exception.Message
+            $rolled = $false
+            if ($manifest) {
+                $rb = Restore-Snapshot -ManifestPath $manifest
+                $rolled = [bool]$rb.Success
+                if (-not $rb.Success) { $err += ' | Rollback errors: ' + ($rb.Errors -join '; ') }
+            }
+            & $record (New-StepRecord $name 'Failed' $err $rolled $sw.Elapsed.TotalSeconds) @{ fix = $Fix.Id; step = $name; status = 'Failed'; detail = $err; rolledBack = $rolled; seconds = $sw.Elapsed.TotalSeconds }
+            continue
+        }
+        & $record (New-StepRecord $name 'Completed' '' $false $sw.Elapsed.TotalSeconds) @{ fix = $Fix.Id; step = $name; status = 'Completed'; seconds = $sw.Elapsed.TotalSeconds }
+
+        $needsReboot = $false
+        foreach ($o in @($out)) { if ($o -is [hashtable] -and $o['NeedsReboot']) { $needsReboot = $true } }
+        if ($needsReboot) {
+            $result.NextStep = $i + 1
+            return (& $finish 'PendingReboot' "Restart required after: $name")
+        }
+
+        try {
+            $v = & $Fix.Verify $Context
+            $lastDetail = [string]$v.Detail
+            if ($v.Passed) { return (& $finish 'Fixed' $lastDetail) }
+        } catch {
+            $lastDetail = "Verification error: $($_.Exception.Message)"
+        }
+    }
+    & $finish 'Failed' $lastDetail
+}
+
+Export-ModuleMember -Function Invoke-Fix

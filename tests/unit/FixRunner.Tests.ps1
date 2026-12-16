@@ -1,0 +1,120 @@
+BeforeAll {
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\Common.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\Snapshot.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\FixLibrary.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\FixRunner.psm1') -Force
+    $script:key = 'HKCU:\Software\RepairKitTest\Runner'
+    function New-Ctx {
+        $script:logs = New-Object System.Collections.Generic.List[object]
+        $script:reports = 0
+        @{
+            SessionDirectory = $TestDrive
+            TestInternet = { $true }
+            Confirm = { param($m) $true }
+            Log = { param($r) $script:logs.Add($r) }
+            OnReport = { $script:reports++ }
+            ToolsDir = $TestDrive
+            Findings = @()
+        }
+    }
+    function New-Fix([object[]]$Steps, [scriptblock]$Verify, [scriptblock]$Detect = { @{ Applies = $true; Why = 'broken' } }) {
+        Test-FixDefinition @{
+            Id = 'Test.Fix'; Title = 'Test'; Summary = 's'; Area = 'A'; Risk = 'Low'
+            Detect = $Detect; Verify = $Verify; Steps = $Steps
+            Snapshot = { param($Ctx) @(@{ Type = 'Registry'; Path = 'HKCU:\Software\RepairKitTest\Runner'; Value = 'V' }) }
+        }
+    }
+}
+AfterAll { Remove-Item -Path 'HKCU:\Software\RepairKitTest' -Recurse -Force -ErrorAction SilentlyContinue }
+
+Describe 'Invoke-Fix' {
+    BeforeEach {
+        Remove-Item -Path $script:key -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -Path $script:key -Force | Out-Null
+        $script:ran = New-Object System.Collections.Generic.List[string]
+    }
+    It 'returns NotNeeded without running steps when Detect says no' {
+        $fix = New-Fix -Detect { @{ Applies = $false; Why = 'already fine' } } -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'NotNeeded'
+        $r.Message | Should -Be 'already fine'
+        $script:ran.Count | Should -Be 0
+    }
+    It 'returns Skipped when Precheck fails' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $fix.Precheck = { @{ Ok = $false; Reason = 'On battery' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Skipped'
+        $r.Message | Should -Be 'On battery'
+    }
+    It 'returns Skipped when offline and the fix needs internet' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $fix.NeedsNet = $true
+        $ctx = New-Ctx; $ctx.TestInternet = { $false }
+        (Invoke-Fix -Fix $fix -Context $ctx).Status | Should -Be 'Skipped'
+    }
+    It 'stops at the first step that makes Verify pass' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'gentle'; Run = { $script:ran.Add('gentle'); Set-ItemProperty -Path 'HKCU:\Software\RepairKitTest\Runner' -Name 'V' -Value 1 } },
+            @{ Name = 'strong'; Run = { $script:ran.Add('strong') } }
+        ) -Verify { @{ Passed = ((Get-ItemProperty 'HKCU:\Software\RepairKitTest\Runner').V -eq 1); Detail = 'checked' } }
+        $ctx = New-Ctx
+        $r = Invoke-Fix -Fix $fix -Context $ctx
+        $r.Status | Should -Be 'Fixed'
+        @($script:ran) | Should -Be @('gentle')
+        $script:reports | Should -BeGreaterThan 0
+    }
+    It 'rolls back a failed step and escalates to the next one' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'breaks'; Run = { Set-ItemProperty -Path 'HKCU:\Software\RepairKitTest\Runner' -Name 'V' -Value 99; throw 'boom' } },
+            @{ Name = 'works'; Run = { $script:ran.Add('works') } }
+        ) -Verify { @{ Passed = ($script:ran -contains 'works'); Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Fixed'
+        $r.Steps[0].Status | Should -Be 'Failed'
+        $r.Steps[0].RolledBack | Should -BeTrue
+        $r.Steps[0].Detail | Should -Match 'boom'
+        (Get-Item -Path $script:key).GetValueNames() | Should -Not -Contain 'V'
+    }
+    It 'returns Failed when no step makes Verify pass' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }, @{ Name = 'b'; Run = { } }) -Verify { @{ Passed = $false; Detail = 'still broken' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Be 'still broken'
+        @($r.Steps | Where-Object Status -eq 'Completed').Count | Should -Be 2
+    }
+    It 'pauses for a reboot and resumes at the next step' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'needs reboot'; Run = { @{ NeedsReboot = $true } } },
+            @{ Name = 'after reboot'; Run = { $script:ran.Add('after') } }
+        ) -Verify { @{ Passed = ($script:ran -contains 'after'); Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'PendingReboot'
+        $r.NextStep | Should -Be 1
+        $r2 = Invoke-Fix -Fix $fix -Context (New-Ctx) -StartStep 1
+        $r2.Status | Should -Be 'Fixed'
+    }
+    It 'on resume, verifies first and skips steps if already fixed' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }, @{ Name = 'b'; Run = { $script:ran.Add('b') } }) -Verify { @{ Passed = $true; Detail = 'ok' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx) -StartStep 1
+        $r.Status | Should -Be 'Fixed'
+        $script:ran.Count | Should -Be 0
+    }
+    It 'marks a declined confirmation and skips a step whose When is false' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'conditional'; When = { $false }; Run = { $script:ran.Add('c') } },
+            @{ Name = 'big one'; Confirm = $true; Run = { $script:ran.Add('big') } }
+        ) -Verify { @{ Passed = $false; Detail = 'no' } }
+        $ctx = New-Ctx; $ctx.Confirm = { param($m) $false }
+        $r = Invoke-Fix -Fix $fix -Context $ctx
+        $r.Steps[0].Status | Should -Be 'Skipped'
+        $r.Steps[1].Status | Should -Be 'Declined'
+        $script:ran.Count | Should -Be 0
+    }
+    It 'treats a Detect that throws as Failed, never as Fixed' {
+        $fix = New-Fix -Detect { throw 'wmi broken' } -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Match 'wmi broken'
+    }
+}
