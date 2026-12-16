@@ -31,27 +31,56 @@ function Invoke-Tool {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     try {
-        [void]$proc.Start()
-    } catch {
-        return [pscustomobject]@{ ExitCode = -1; Output = "Failed to start ${FilePath}: $($_.Exception.Message)"; TimedOut = $false; Duration = $sw.Elapsed }
+        try {
+            [void]$proc.Start()
+        } catch {
+            return [pscustomobject]@{ ExitCode = -1; Output = "Failed to start ${FilePath}: $($_.Exception.Message)"; TimedOut = $false; Duration = $sw.Elapsed }
+        }
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        $timedOut = -not $proc.WaitForExit($TimeoutSec * 1000)
+        if ($timedOut) {
+            # Children that inherited the pipes would keep the reads below open, so kill the whole tree.
+            Stop-ProcessTree -ProcessId $proc.Id
+            try { $proc.Kill() } catch { }
+            [void]$proc.WaitForExit(5000)
+        }
+        $text = ''
+        $outDone = $stdout.Wait(5000)
+        $errDone = $stderr.Wait(5000)
+        if ($outDone) { $text += $stdout.Result }
+        if ($errDone) { $text += $stderr.Result }
+        if ($timedOut -or -not ($outDone -and $errDone)) { $text += '[output truncated: timed out]' }
+        $exit = -1
+        if (-not $timedOut) { $exit = $proc.ExitCode }
+        [pscustomobject]@{
+            ExitCode = $exit
+            Output = (ConvertFrom-ToolOutput $text)
+            TimedOut = $timedOut
+            Duration = $sw.Elapsed
+        }
+    } finally {
+        $proc.Dispose()
     }
-    $stdout = $proc.StandardOutput.ReadToEndAsync()
-    $stderr = $proc.StandardError.ReadToEndAsync()
-    $timedOut = -not $proc.WaitForExit($TimeoutSec * 1000)
-    if ($timedOut) {
-        try { $proc.Kill() } catch { }
-        [void]$proc.WaitForExit(5000)
-    }
-    $text = ''
-    try { $text = $stdout.Result + $stderr.Result } catch { }
-    $exit = -1
-    if (-not $timedOut) { $exit = $proc.ExitCode }
-    [pscustomobject]@{
-        ExitCode = $exit
-        Output = (ConvertFrom-ToolOutput $text)
-        TimedOut = $timedOut
-        Duration = $sw.Elapsed
-    }
+}
+
+function Stop-ProcessTree {
+    param([int]$ProcessId)
+    # Direct Process use (not Invoke-Tool) so the kill path cannot recurse into the timeout logic.
+    try {
+        $tk = New-Object System.Diagnostics.ProcessStartInfo
+        $tk.FileName = 'taskkill.exe'
+        $tk.Arguments = "/T /F /PID $ProcessId"
+        $tk.UseShellExecute = $false
+        $tk.RedirectStandardOutput = $true
+        $tk.RedirectStandardError = $true
+        $tk.CreateNoWindow = $true
+        $tkProc = [System.Diagnostics.Process]::Start($tk)
+        $null = $tkProc.StandardOutput.ReadToEndAsync()
+        $null = $tkProc.StandardError.ReadToEndAsync()
+        [void]$tkProc.WaitForExit(10000)
+        $tkProc.Dispose()
+    } catch { }
 }
 
 function Test-Internet {

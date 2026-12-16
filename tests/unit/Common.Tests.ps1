@@ -15,6 +15,17 @@ Describe 'Invoke-Tool' {
         $r.ExitCode | Should -Be -1
         $r.Duration.TotalSeconds | Should -BeLessThan 15
     }
+    It 'kills child processes that hold the output pipe' {
+        $before = @(Get-Process -Name ping -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        $r = Invoke-Tool -FilePath 'cmd.exe' -ArgumentList '/c', 'ping -n 60 127.0.0.1' -TimeoutSec 2
+        $r.TimedOut | Should -BeTrue
+        $r.ExitCode | Should -Be -1
+        $r.Duration.TotalSeconds | Should -BeLessThan 20
+        Start-Sleep -Seconds 2
+        $after = @(Get-Process -Name ping -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        $leaked = @($after | Where-Object { $before -notcontains $_ })
+        $leaked.Count | Should -Be 0
+    }
     It 'reports a tool that cannot start' {
         $r = Invoke-Tool -FilePath 'C:\nope\missing-tool.exe' -TimeoutSec 5
         $r.ExitCode | Should -Be -1
