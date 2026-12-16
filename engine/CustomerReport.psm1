@@ -1,0 +1,135 @@
+Set-StrictMode -Version 2.0
+
+function Read-LaborTable {
+    param([Parameter(Mandatory)][string]$Path)
+    Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+}
+
+function Get-PropValue {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
+function Get-FixLaborMinutes {
+    param([Parameter(Mandatory)]$Result, [Parameter(Mandatory)]$LaborTable)
+    $table = Get-PropValue $LaborTable.fixes $Result.Id
+    $total = 0
+    foreach ($step in @($Result.Steps | Where-Object { $_ })) {
+        $charge = ($step.Status -eq 'Completed') -or ($step.Status -eq 'Failed' -and $LaborTable.chargeFailedAttempts)
+        if (-not $charge) { continue }
+        $min = Get-PropValue $table $step.Name
+        if ($null -eq $min) { $min = Get-PropValue $table 'default' }
+        if ($null -ne $min) { $total += [int]$min }
+    }
+    $total
+}
+
+function Format-Labor {
+    param([Parameter(Mandatory, Position = 0)][int]$Minutes)
+    $h = [math]::Floor($Minutes / 60)
+    $m = $Minutes % 60
+    if ($h -eq 0) { return "$m min" }
+    if ($m -eq 0) { return "$h h" }
+    "$h h $m min"
+}
+
+function Get-CustomerStatusText {
+    param($Result)
+    switch ($Result.Status) {
+        'Fixed' { 'Completed' }
+        'NotNeeded' { 'Checked - no problem found' }
+        'Skipped' { "Not performed - $($Result.Message)" }
+        'PendingReboot' { 'In progress - restart required' }
+        default { 'Could not be completed - see recommendations below' }
+    }
+}
+
+function Write-CustomerReport {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Session,
+        [Parameter(Mandatory)]$LaborTable,
+        [Parameter(Mandatory)][string]$Folder,
+        [switch]$Final
+    )
+    if (-not $Session.CustomerReportPath -or (Split-Path $Session.CustomerReportPath -Parent) -ne $Folder) {
+        $Session.CustomerReportPath = Join-Path $Folder ("PC Service Report - {0}.html" -f (Get-Date -Format 'yyyy-MM-dd HHmm'))
+    }
+    $htmlPath = $Session.CustomerReportPath
+    $txtPath = [System.IO.Path]::ChangeExtension($htmlPath, '.txt')
+    $enc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    $scanType = [string]$Session.ScanType
+    if ($scanType -and $scanType -ne 'None') {
+        $scanMin = [int](Get-PropValue $LaborTable.scan $scanType)
+        $rows.Add([pscustomobject]@{ Title = "$scanType diagnostic scan"; Summary = 'Checked hardware health, system logs, storage, security and stability.'; Status = 'Completed'; Minutes = $scanMin })
+    }
+    foreach ($r in @($Session.Results | Where-Object { $_ })) {
+        $rows.Add([pscustomobject]@{ Title = $r.Title; Summary = $r.Summary; Status = (Get-CustomerStatusText $r); Minutes = (Get-FixLaborMinutes -Result $r -LaborTable $LaborTable) })
+    }
+    $total = 0; foreach ($row in $rows) { $total += $row.Minutes }
+
+    $attention = New-Object System.Collections.Generic.List[string]
+    foreach ($a in @($Session.Attention | Where-Object { $_ })) { $attention.Add([string]$a) }
+    foreach ($r in @($Session.Results | Where-Object { $_ -and $_.Status -eq 'Failed' })) {
+        $attention.Add("$($r.Title): could not be completed. Further service is recommended.")
+    }
+
+    $stateText = 'Service in progress'
+    if ($Final) { $stateText = 'Service completed' }
+    $date = Get-Date -Format 'MMMM d, yyyy h:mm tt'
+    $computer = $Session.Computer
+    if ($Session.ComputerModel) { $computer = "$($Session.ComputerModel) ($($Session.Computer))" }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>PC Service Report</title><style>")
+    [void]$sb.Append("body{font-family:Segoe UI,Arial,sans-serif;max-width:820px;margin:24px auto;color:#1f2328;padding:0 16px}")
+    [void]$sb.Append("h1{font-size:24px;margin-bottom:4px}h2{font-size:17px;margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}")
+    [void]$sb.Append("table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #e5e5e5;padding:8px;text-align:left;vertical-align:top}")
+    [void]$sb.Append(".labor{white-space:nowrap;text-align:right}.total{font-weight:700;text-align:right;margin-top:10px}.muted{color:#59636e}")
+    [void]$sb.Append(".state{display:inline-block;padding:2px 10px;border-radius:10px;background:#ddf4ff}</style></head><body>")
+    [void]$sb.Append("<h1>PC Service Report</h1><div class='muted'>$(& $enc $date)</div><p><span class='state'>$(& $enc $stateText)</span></p>")
+    [void]$sb.Append("<table><tr><th>Computer</th><td>$(& $enc $computer)</td></tr>")
+    if ($Session.Ticket) { [void]$sb.Append("<tr><th>Ticket</th><td>$(& $enc $Session.Ticket)</td></tr>") }
+    [void]$sb.Append("</table><h2>Services performed</h2><table><tr><th>Service</th><th>Result</th><th class='labor'>Labor</th></tr>")
+    foreach ($row in $rows) {
+        [void]$sb.Append("<tr><td><b>$(& $enc $row.Title)</b><div class='muted'>$(& $enc $row.Summary)</div></td><td>$(& $enc $row.Status)</td><td class='labor'>$(& $enc (Format-Labor $row.Minutes))</td></tr>")
+    }
+    [void]$sb.Append("</table><div class='total'>Total labor: $(& $enc (Format-Labor $total))</div>")
+    if ($attention.Count -gt 0) {
+        [void]$sb.Append("<h2>Recommendations</h2><ul>")
+        foreach ($a in $attention) { [void]$sb.Append("<li>$(& $enc $a)</li>") }
+        [void]$sb.Append("</ul>")
+    }
+    [void]$sb.Append("</body></html>")
+
+    $txt = New-Object System.Text.StringBuilder
+    [void]$txt.AppendLine('PC Service Report')
+    [void]$txt.AppendLine($date)
+    [void]$txt.AppendLine($stateText)
+    [void]$txt.AppendLine("Computer: $computer")
+    if ($Session.Ticket) { [void]$txt.AppendLine("Ticket: $($Session.Ticket)") }
+    [void]$txt.AppendLine('')
+    [void]$txt.AppendLine('Services performed:')
+    foreach ($row in $rows) {
+        [void]$txt.AppendLine(" - $($row.Title): $($row.Status). Labor: $(Format-Labor $row.Minutes)")
+        [void]$txt.AppendLine("   $($row.Summary)")
+    }
+    [void]$txt.AppendLine("Total labor: $(Format-Labor $total)")
+    if ($attention.Count -gt 0) {
+        [void]$txt.AppendLine('')
+        [void]$txt.AppendLine('Recommendations:')
+        foreach ($a in $attention) { [void]$txt.AppendLine(" - $a") }
+    }
+
+    $utf8 = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($htmlPath, $sb.ToString(), $utf8)
+    [System.IO.File]::WriteAllText($txtPath, $txt.ToString(), $utf8)
+    $htmlPath
+}
+
+Export-ModuleMember -Function Read-LaborTable, Get-FixLaborMinutes, Format-Labor, Write-CustomerReport

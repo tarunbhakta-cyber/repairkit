@@ -1,0 +1,8 @@
+{
+  "chargeFailedAttempts": false,
+  "scan": { "Quick": 30, "Full": 60, "None": 0 },
+  "fixes": {
+    "Power.FastStartup": { "Disable Fast Startup": 10 },
+    "Print.Spooler": { "Restart print spooler and clear stuck jobs": 20 }
+  }
+}
