@@ -90,6 +90,16 @@ Describe 'Customer report hardening' {
         $all | Should -Not -Match 'wmi broken'
         $all | Should -Match 'Not performed - not needed at this time'
     }
+    It 'shows a running fix as In progress and charges its completed steps' {
+        $s = New-ReportSession
+        $s.Results = @([pscustomobject]@{ Id = 'WU.Repair'; Title = 'Repair Windows Update'; Summary = 'Repairing.'; Status = 'Running'; Message = ''
+            Steps = @([pscustomobject]@{ Name = 'Reset update cache'; Status = 'Completed' }) })
+        $html = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $TestDrive
+        $content = Get-Content -LiteralPath $html -Raw
+        $content | Should -Match '<td>In progress</td>'
+        $content | Should -Not -Match 'Could not be completed'
+        $content | Should -Match 'Total labor: 45 min'
+    }
     It 'maps the no internet and locked messages to fixed phrases' {
         $s = New-ReportSession
         $s.Results += [pscustomobject]@{ Id = 'Net.A'; Title = 'Net A'; Summary = 'A.'; Status = 'Skipped'; Message = 'No internet connection.'; Steps = @() }

@@ -47,6 +47,30 @@ Describe 'Invoke-Fix' {
         $r.Status | Should -Be 'Skipped'
         $r.Message | Should -Be 'On battery'
     }
+    It 'uses the last hashtable from a Precheck that emits stray output' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $fix.Precheck = { 'noise'; @{ Ok = $true }; @{ Ok = $false; Reason = 'Low disk' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Skipped'
+        $r.Message | Should -Be 'Low disk'
+        $script:ran.Count | Should -Be 0
+    }
+    It 'runs the steps when Precheck returns Ok true' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $fix.Precheck = { @{ Ok = $true } }
+        (Invoke-Fix -Fix $fix -Context (New-Ctx)).Status | Should -Be 'Fixed'
+        $script:ran.Count | Should -Be 1
+    }
+    It 'fails with Check failed when Precheck returns no hashtable or a non-bool Ok' {
+        foreach ($pc in @({ 'yes' }, { @{ Ok = 'true' } }, { @{ Reason = 'x' } }, { })) {
+            $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $true; Detail = '' } }
+            $fix.Precheck = $pc
+            $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+            $r.Status | Should -Be 'Failed'
+            $r.Message | Should -Be 'Check failed: Precheck returned an invalid result'
+        }
+        $script:ran.Count | Should -Be 0
+    }
     It 'returns Skipped when offline and the fix needs internet' {
         $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = '' } }
         $fix.NeedsNet = $true

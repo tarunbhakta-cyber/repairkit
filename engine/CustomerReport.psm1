@@ -50,6 +50,7 @@ function Get-CustomerStatusText {
             else { 'Not performed - not needed at this time' }
         }
         'PendingReboot' { 'In progress - restart required' }
+        'Running' { 'In progress' }
         default { 'Could not be completed - see recommendations below' }
     }
 }

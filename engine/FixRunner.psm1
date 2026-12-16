@@ -28,7 +28,11 @@ function Invoke-Fix {
     param(
         [Parameter(Mandatory)][hashtable]$Fix,
         [Parameter(Mandatory)][hashtable]$Context,
-        [ValidateRange(0, [int]::MaxValue)][int]$StartStep = 0
+        [ValidateRange(0, [int]::MaxValue)][int]$StartStep = 0,
+        # When given, in-flight progress is written to the session (Status 'Running') after every step,
+        # before OnReport, and the final OnReport is left to Invoke-RepairPlan.
+        $Session = $null,
+        [object[]]$PriorSteps = @()
     )
     $result = [pscustomobject]@{
         Id = $Fix.Id; Title = $Fix.Title; Summary = $Fix.Summary
@@ -46,14 +50,23 @@ function Invoke-Fix {
         $result.Steps = $steps.ToArray()
         $result.FinishedAt = (Get-Date).ToString('o')
         Invoke-ContextCallback $Context 'Log' @(@{ fix = $Fix.Id; event = 'finish'; status = $Status; message = $Message })
-        Invoke-ContextCallback $Context 'OnReport'
+        if ($null -eq $Session) { Invoke-ContextCallback $Context 'OnReport' }
         $result
     }
-    # Records one step outcome, logs it and refreshes the customer report.
+    # Records one step outcome, logs it, saves the in-flight result to the session and refreshes the customer report.
     $record = {
         param($StepRecord, [hashtable]$LogRecord)
         $steps.Add($StepRecord)
         Invoke-ContextCallback $Context 'Log' @($LogRecord)
+        if ($null -ne $Session) {
+            $running = [pscustomobject]@{
+                Id = $result.Id; Title = $result.Title; Summary = $result.Summary
+                Status = 'Running'; Message = ''; NextStep = 0
+                Steps = @(@($PriorSteps | Where-Object { $_ }) + $steps.ToArray()); StartedAt = $result.StartedAt; FinishedAt = $null
+            }
+            Set-SessionResult $Session $running
+            Save-RepairSession -Session $Session
+        }
         Invoke-ContextCallback $Context 'OnReport'
     }
 
@@ -72,8 +85,11 @@ function Invoke-Fix {
             if (-not $d.Applies) { return (& $finish 'NotNeeded' ([string]$d.Why)) }
         }
         if ($Fix.ContainsKey('Precheck') -and $Fix.Precheck) {
-            $p = & $Fix.Precheck $Context
-            if (-not $p.Ok) { return (& $finish 'Skipped' ([string]$p.Reason)) }
+            $p = Get-CheckHashtable @(& $Fix.Precheck $Context)
+            if ($null -eq $p -or -not ($p['Ok'] -is [bool])) {
+                return (& $finish 'Failed' 'Check failed: Precheck returned an invalid result')
+            }
+            if (-not $p['Ok']) { return (& $finish 'Skipped' ([string]$p['Reason'])) }
         }
         if ($Fix.NeedsNet) {
             $testNet = $Context['TestInternet']
@@ -202,6 +218,7 @@ function Invoke-RepairPlan {
             }
             Set-SessionResult $Session $locked
             Save-RepairSession -Session $Session
+            Invoke-ContextCallback $Context 'OnReport'
             continue
         }
         $start = 0
@@ -219,15 +236,19 @@ function Invoke-RepairPlan {
                 }
                 Set-SessionResult $Session $bad
                 Save-RepairSession -Session $Session
+                Invoke-ContextCallback $Context 'OnReport'
                 continue
             }
         }
-        $result = Invoke-Fix -Fix $fix -Context $Context -StartStep $start
+        $prior = @()
+        if ($resuming) { $prior = @(@($previous.Steps) | Where-Object { $_ }) }
+        $result = Invoke-Fix -Fix $fix -Context $Context -StartStep $start -Session $Session -PriorSteps $prior
         if ($resuming) {
-            $result.Steps = @(@($previous.Steps) + @($result.Steps))
+            $result.Steps = @(@($prior) + @($result.Steps))
         }
         Set-SessionResult $Session $result
         Save-RepairSession -Session $Session
+        Invoke-ContextCallback $Context 'OnReport'
         if ($result.Status -eq 'PendingReboot') {
             $Session.State = 'PendingReboot'
             Save-RepairSession -Session $Session

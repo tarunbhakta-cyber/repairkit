@@ -99,4 +99,60 @@ Describe 'Invoke-RepairPlan' {
         $r.Status | Should -Be 'Fixed'
         $r.Message | Should -Not -Match 'Resume position invalid'
     }
+    It 'saves in-flight progress to the session before every OnReport' {
+        Mock Unregister-ResumeTask -ModuleName FixRunner { }
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'progress'
+        $script:seen = New-Object System.Collections.Generic.List[object]
+        $script:disk = New-Object System.Collections.Generic.List[object]
+        $fix = Test-FixDefinition @{
+            Id = 'P.Two'; Title = 'P'; Summary = 's'; Area = 'A'; Risk = 'Low'
+            Detect = { @{ Applies = $true; Why = '' } }
+            Steps = @(@{ Name = 'one'; Run = { } }, @{ Name = 'two'; Run = { } })
+            Verify = { @{ Passed = $false; Detail = 'no' } }
+        }
+        $ctx = New-PlanCtx $s
+        $ctx.OnReport = {
+            $r = @($s.Results) | Where-Object { $_.Id -eq 'P.Two' } | Select-Object -First 1
+            if ($r) { $script:seen.Add(('{0}:{1}' -f $r.Status, @($r.Steps).Count)) } else { $script:seen.Add('none') }
+            $d = @((Read-RepairSession -Directory $s.Directory).Results) | Where-Object { $_ -and $_.Id -eq 'P.Two' } | Select-Object -First 1
+            if ($d) { $script:disk.Add(('{0}:{1}' -f $d.Status, @($d.Steps).Count)) } else { $script:disk.Add('none') }
+        }
+        Invoke-RepairPlan -Session $s -Plan @($fix) -Context $ctx | Out-Null
+        ($script:seen.ToArray() -join '|') | Should -Be 'Running:1|Running:2|Failed:2'
+        ($script:disk.ToArray() -join '|') | Should -Be 'Running:1|Running:2|Failed:2'
+    }
+    It 'leaves the completed steps of an interrupted fix in session.json' {
+        Mock Unregister-ResumeTask -ModuleName FixRunner { }
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'crash'
+        $fix = Test-FixDefinition @{
+            Id = 'C.Rash'; Title = 'C'; Summary = 's'; Area = 'A'; Risk = 'Low'
+            Detect = { @{ Applies = $true; Why = '' } }
+            Steps = @(@{ Name = 'one'; Run = { } }, @{ Name = 'two'; Run = { } })
+            Verify = { @{ Passed = $false; Detail = 'no' } }
+        }
+        $ctx = New-PlanCtx $s
+        # Simulates the process dying while recording step two: the third save (plan start, step one, step two) throws.
+        $script:saves = 0
+        Mock Save-RepairSession -ModuleName FixRunner {
+            $script:saves++
+            if ($script:saves -ge 3) { throw 'process died' }
+            Session\Save-RepairSession -Session $Session
+        }
+        { Invoke-RepairPlan -Session $s -Plan @($fix) -Context $ctx } | Should -Throw
+        $d = @((Read-RepairSession -Directory $s.Directory).Results) | Where-Object { $_ -and $_.Id -eq 'C.Rash' }
+        $d.Status | Should -Be 'Running'
+        @($d.Steps).Count | Should -Be 1
+        @($d.Steps)[0].Name | Should -Be 'one'
+        @($d.Steps)[0].Status | Should -Be 'Completed'
+    }
+    It 'reports after a locked result is saved' {
+        Mock Unregister-ResumeTask -ModuleName FixRunner { }
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'lockrep'
+        $script:lockSeen = @()
+        $ctx = New-PlanCtx $s
+        $ctx.OnReport = { $script:lockSeen += @(@($s.Results) | ForEach-Object { $_.Status }) -join ',' }
+        $plan = @(New-PlanFix 'WU.Repair' { } { @{ Passed = $true; Detail = '' } } $true)
+        Invoke-RepairPlan -Session $s -Plan $plan -Context $ctx -LockedIds @('WU.Repair') | Out-Null
+        $script:lockSeen | Should -Contain 'Skipped'
+    }
 }
