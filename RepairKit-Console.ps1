@@ -49,6 +49,30 @@ function Confirm-Tech {
     return ($a -eq '' -or $a -match '^[Yy]')
 }
 
+# Ends a run that stops before or without running the plan (exit 1 or 2) once a session exists:
+# records it as Cancelled, writes the final customer report and saves the session.
+$script:rpReason = ''
+$script:rpLogged = $false
+function Stop-Run {
+    param([Parameter(Mandatory)][int]$Code)
+    $session.State = 'Cancelled'
+    $session.FinishedAt = (Get-Date).ToString('o')
+    $ran = @(@($session.Results) | Where-Object { $_ } | ForEach-Object { @($_.Steps) } | Where-Object { $_ -and $_.Status -in 'Completed', 'Failed' })
+    $line = 'Service was stopped before any changes were made.'
+    if ($ran.Count -eq 0 -and @($session.Attention) -cnotcontains $line) {
+        $session.Attention = @(@($session.Attention | Where-Object { $_ }) + $line)
+    }
+    if ($script:rpReason -and -not $script:rpLogged) {
+        Write-ActionLog -Session $session -Record @{ type = 'override'; kind = 'restore-point'; reason = $script:rpReason }
+        $script:rpLogged = $true
+    }
+    Save-RepairSession $session
+    $p = Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder -Final
+    Save-RepairSession $session
+    Write-Host "Customer report: $p" -ForegroundColor Green
+    exit $Code
+}
+
 $labor = Read-LaborTable -Path $LaborTimesPath
 if (-not $ReportFolder) { $ReportFolder = Get-UserDownloadsFolder -User (Get-InteractiveUser) }
 New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
@@ -90,6 +114,8 @@ try {
             $findings = @($doc.findings)
             if ($doc.flags) { $flags = $doc.flags }
         }
+        # The run continues, so the note left by an earlier interruption no longer applies.
+        $session.Attention = @(@($session.Attention) | Where-Object { $_ -and [string]$_ -cne 'Service was interrupted before completion.' })
     }
     Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder | Out-Null
     Save-RepairSession $session
@@ -131,7 +157,7 @@ try {
     }
     if (-not $Resume -and @($Fix).Count -gt 0 -and $knownCount -eq 0) {
         Write-Host "None of the requested fixes exist: $(@($Fix) -join ', '). Use -ListFixes to see valid ids." -ForegroundColor Red
-        exit 1
+        Stop-Run 1
     }
     if ($selectedIds.Count -eq 0) {
         Write-Host 'No fixes selected.' -ForegroundColor Yellow
@@ -151,9 +177,9 @@ try {
     $gate = Test-SafetyGate -Flags $flags -OverrideReason $effectiveOverride -Plan $plan
     if (-not $gate.Allowed) {
         Write-Host $gate.Reason -ForegroundColor Red
-        if ($Yes) { exit 2 }
+        if ($Yes) { Stop-Run 2 }
         $reason = Read-Host 'Type a reason to override (or press Enter to stop)'
-        if (-not $reason) { exit 2 }
+        if (-not $reason) { Stop-Run 2 }
         $effectiveOverride = $reason
         $newOverride = $true
         $gate = Test-SafetyGate -Flags $flags -OverrideReason $reason -Plan $plan
@@ -171,10 +197,16 @@ try {
         Save-RepairSession $session
         if (-not $rp.Created) {
             Write-Host "Restore point could not be created: $($rp.Message)" -ForegroundColor Red
-            if ($Yes) { exit 2 }
+            if ($Yes) { Stop-Run 2 }
             $reason = Read-Host 'Type a reason to continue without a restore point (or press Enter to stop)'
-            if (-not $reason) { exit 2 }
-            $session.Override = "$($session.Override) | No restore point: $reason"
+            if (-not $reason) { Stop-Run 2 }
+            $script:rpReason = $reason
+            $note = "No restore point: $reason"
+            if ($session.Override) { $note = "$($session.Override) | $note" }
+            $session.Override = $note
+            Save-RepairSession $session
+            Write-ActionLog -Session $session -Record @{ type = 'override'; kind = 'restore-point'; reason = $reason }
+            $script:rpLogged = $true
         }
     }
 
@@ -182,7 +214,8 @@ try {
     $context = @{
         SessionDirectory = $session.Directory
         TestInternet = { Test-Internet }
-        Confirm = { param($m) Confirm-Tech $m }
+        # Steps marked Confirm need a technician at the keyboard: under -Yes they are declined.
+        Confirm = { param($m) if ($Yes) { return $false }; Confirm-Tech $m }
         Log = { param($r) Write-ActionLog -Session $session -Record $r; if ($r.status) { Write-Host ("  {0} {1} {2}" -f $r.fix, $r.step, $r.status) } }
         OnReport = { Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder | Out-Null }
         ToolsDir = (Join-Path $here 'tools')
@@ -196,7 +229,7 @@ try {
     foreach ($r in @($session.Results)) { Write-Host ("{0,-22} {1,-13} {2}" -f $r.Id, $r.Status, $r.Message) }
     Write-Host "Customer report: $path" -ForegroundColor Green
     if ($state -eq 'PendingReboot') {
-        Write-Host 'A restart is required. RepairKit will continue automatically after sign-in.' -ForegroundColor Yellow
+        Write-Host 'A restart is required. RepairKit continues automatically when an administrator signs in; otherwise run RepairKit.cmd and accept Resume.' -ForegroundColor Yellow
         exit 3
     }
     exit 0
