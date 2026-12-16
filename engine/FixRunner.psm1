@@ -172,4 +172,74 @@ function Invoke-Fix {
     & $finish 'Failed' $lastDetail
 }
 
-Export-ModuleMember -Function Invoke-Fix
+function Set-SessionResult {
+    param($Session, $Result)
+    $others = @(@($Session.Results) | Where-Object { $_ -and $_.Id -ne $Result.Id })
+    $Session.Results = @($others) + @($Result)
+}
+
+function Invoke-RepairPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Session,
+        [Parameter(Mandatory)][hashtable[]]$Plan,
+        [Parameter(Mandatory)][hashtable]$Context,
+        [string]$LauncherPath,
+        [string[]]$LockedIds = @()
+    )
+    $Session.Plan = @(@($Plan) | ForEach-Object { $_.Id })
+    $Session.State = 'Running'
+    Save-RepairSession -Session $Session
+    $final = @('Fixed', 'NotNeeded', 'Skipped', 'Failed')
+    foreach ($fix in @($Plan)) {
+        $previous = @(@($Session.Results) | Where-Object { $_ -and $_.Id -eq $fix.Id }) | Select-Object -First 1
+        if ($previous -and $previous.Status -in $final) { continue }
+        if (@($LockedIds) -contains $fix.Id) {
+            $locked = [pscustomobject]@{
+                Id = $fix.Id; Title = $fix.Title; Summary = $fix.Summary; Status = 'Skipped'
+                Message = 'Locked: hardware problem detected.'; NextStep = 0; Steps = @()
+                StartedAt = (Get-Date).ToString('o'); FinishedAt = (Get-Date).ToString('o')
+            }
+            Set-SessionResult $Session $locked
+            Save-RepairSession -Session $Session
+            continue
+        }
+        $start = 0
+        $resuming = [bool]($previous -and $previous.Status -eq 'PendingReboot')
+        if ($resuming) {
+            # NextStep came from disk: never trust it blindly.
+            $valid = $true
+            try { $start = [int]$previous.NextStep } catch { $valid = $false }
+            if ($valid -and ($start -lt 0 -or $start -ge @($fix.Steps).Count)) { $valid = $false }
+            if (-not $valid) {
+                $bad = [pscustomobject]@{
+                    Id = $fix.Id; Title = $fix.Title; Summary = $fix.Summary; Status = 'Failed'
+                    Message = 'Resume position invalid; fix not resumed.'; NextStep = 0; Steps = @($previous.Steps)
+                    StartedAt = (Get-Date).ToString('o'); FinishedAt = (Get-Date).ToString('o')
+                }
+                Set-SessionResult $Session $bad
+                Save-RepairSession -Session $Session
+                continue
+            }
+        }
+        $result = Invoke-Fix -Fix $fix -Context $Context -StartStep $start
+        if ($resuming) {
+            $result.Steps = @(@($previous.Steps) + @($result.Steps))
+        }
+        Set-SessionResult $Session $result
+        Save-RepairSession -Session $Session
+        if ($result.Status -eq 'PendingReboot') {
+            $Session.State = 'PendingReboot'
+            Save-RepairSession -Session $Session
+            if ($LauncherPath) { Register-ResumeTask -Session $Session -LauncherPath $LauncherPath }
+            return 'PendingReboot'
+        }
+    }
+    $Session.State = 'Completed'
+    $Session.FinishedAt = (Get-Date).ToString('o')
+    Save-RepairSession -Session $Session
+    Unregister-ResumeTask
+    'Completed'
+}
+
+Export-ModuleMember -Function Invoke-Fix, Invoke-RepairPlan
