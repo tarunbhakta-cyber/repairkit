@@ -98,7 +98,8 @@ Describe 'Customer report hardening' {
         $content = Get-Content -LiteralPath $html -Raw
         $content | Should -Match '<td>In progress</td>'
         $content | Should -Not -Match 'Could not be completed'
-        $content | Should -Match 'Total labor: 45 min'
+        $content | Should -Match "<td>In progress</td><td class='labor'>15 min</td>"
+        $content | Should -Match 'Total labor: 1 h 15 min'
     }
     It 'maps the no internet and locked messages to fixed phrases' {
         $s = New-ReportSession
