@@ -4,24 +4,40 @@ function Test-FixDefinition {
     [CmdletBinding()]
     param([Parameter(Mandatory, Position = 0)][hashtable]$Fix)
     $id = [string]$Fix['Id']
-    if ($id -notmatch '^[A-Za-z]+\.[A-Za-z]+$') { throw "Fix Id '$id' must look like Area.Name" }
+    if ($id -cnotmatch '^[A-Za-z]+\.[A-Za-z]+\z') { throw "Fix Id '$id' must look like Area.Name" }
     foreach ($k in 'Title', 'Summary', 'Area') {
         if (-not ($Fix[$k] -is [string]) -or -not $Fix[$k]) { throw "Fix ${id}: '$k' must be a non-empty string" }
     }
-    if ($Fix['Risk'] -notin 'Low', 'Medium', 'High') { throw "Fix ${id}: Risk must be Low, Medium or High" }
+    if ($Fix['Risk'] -cnotin 'Low', 'Medium', 'High') { throw "Fix ${id}: Risk must be Low, Medium or High" }
     foreach ($k in 'Detect', 'Verify') {
         if (-not ($Fix[$k] -is [scriptblock])) { throw "Fix ${id}: '$k' must be a scriptblock" }
     }
     foreach ($k in 'Precheck', 'Snapshot', 'Undo') {
         if ($Fix.ContainsKey($k) -and $null -ne $Fix[$k] -and -not ($Fix[$k] -is [scriptblock])) { throw "Fix ${id}: '$k' must be a scriptblock" }
     }
+    foreach ($k in 'NeedsNet', 'MayReboot', 'DiskHeavy') {
+        if ($Fix.ContainsKey($k) -and $null -ne $Fix[$k] -and -not ($Fix[$k] -is [bool])) { throw "Fix ${id}: '$k' must be a boolean" }
+    }
+    if ($Fix.ContainsKey('MaxMinutes') -and $null -ne $Fix['MaxMinutes'] -and (-not ($Fix['MaxMinutes'] -is [int]) -or $Fix['MaxMinutes'] -le 0)) {
+        throw "Fix ${id}: 'MaxMinutes' must be a positive integer"
+    }
+    foreach ($k in 'DependsOn', 'Triggers') {
+        if (-not $Fix.ContainsKey($k) -or $null -eq $Fix[$k]) { continue }
+        foreach ($item in @($Fix[$k])) {
+            if (-not ($item -is [string]) -or -not $item) { throw "Fix ${id}: every $k entry must be a non-empty string" }
+            if ($k -eq 'Triggers') {
+                try { $null = [regex]::new($item) } catch { throw "Fix ${id}: Trigger '$item' is not a valid regex" }
+            }
+        }
+    }
     $steps = @($Fix['Steps'])
     if ($steps.Count -eq 0 -or $null -eq $steps[0]) { throw "Fix ${id}: Steps must contain at least one step" }
     foreach ($s in $steps) {
         if (-not ($s -is [hashtable])) { throw "Fix ${id}: each step must be a hashtable" }
-        if (-not $s['Name']) { throw "Fix ${id}: a step is missing Name" }
+        if (-not ($s['Name'] -is [string]) -or -not $s['Name']) { throw "Fix ${id}: a step Name must be a non-empty string" }
         if (-not ($s['Run'] -is [scriptblock])) { throw "Fix ${id}: step '$($s['Name'])' is missing Run" }
         if ($s.ContainsKey('When') -and -not ($s['When'] -is [scriptblock])) { throw "Fix ${id}: step '$($s['Name'])' When must be a scriptblock" }
+        if ($s.ContainsKey('Confirm') -and $null -ne $s['Confirm'] -and -not ($s['Confirm'] -is [bool])) { throw "Fix ${id}: step '$($s['Name'])' Confirm must be a boolean" }
     }
     $defaults = @{ NeedsNet = $false; MayReboot = $false; DiskHeavy = $false; MaxMinutes = 30; DependsOn = @(); Triggers = @() }
     foreach ($k in $defaults.Keys) { if (-not $Fix.ContainsKey($k) -or $null -eq $Fix[$k]) { $Fix[$k] = $defaults[$k] } }
@@ -45,12 +61,15 @@ function Get-FixLibrary {
         $seen[$fix.Id] = $true
         $fixes.Add($fix)
     }
-    return ,$fixes.ToArray()
+    $fixes.ToArray()
 }
 
 function Resolve-FixPlan {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable[]]$Library, [Parameter(Mandatory)][string[]]$SelectedIds)
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Library,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$SelectedIds
+    )
     $byId = @{}
     foreach ($f in $Library) { $byId[$f.Id] = $f }
     foreach ($id in $SelectedIds) { if (-not $byId.ContainsKey($id)) { throw "Unknown fix id '$id'" } }
@@ -70,12 +89,15 @@ function Resolve-FixPlan {
         $ordered.Add($byId[$Id])
     }
     foreach ($id in $SelectedIds) { & $visit $id }
-    return ,$ordered.ToArray()
+    $ordered.ToArray()
 }
 
 function Get-RecommendedFixIds {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable[]]$Library, [string[]]$FindingKeys = @())
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Library,
+        [Parameter()][AllowEmptyCollection()][string[]]$FindingKeys = @()
+    )
     $ids = New-Object System.Collections.Generic.List[string]
     foreach ($fix in $Library) {
         $hit = $false
@@ -85,7 +107,7 @@ function Get-RecommendedFixIds {
         }
         if ($hit) { $ids.Add([string]$fix.Id) }
     }
-    return ,$ids.ToArray()
+    $ids.ToArray()
 }
 
 Export-ModuleMember -Function Test-FixDefinition, Get-FixLibrary, Resolve-FixPlan, Get-RecommendedFixIds
