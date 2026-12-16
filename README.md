@@ -103,3 +103,11 @@ Rules that keep the result accurate:
 - **Confidence needs strong evidence.** Many small, common errors that appear on most healthy PCs never produce High or Medium confidence.
 
 See `docs/diagnostic-method.md` for the evidence tiers behind the weights.
+
+## RepairKit (repair) - preview
+
+`RepairKit.cmd` runs a scan, shows recommended fixes for approval, applies them with a restore point and automatic rollback, and writes a customer report to the signed-in user's Downloads folder (`PC Service Report - <date>.html`).
+
+- List fixes: `.\RepairKit-Console.ps1 -ListFixes`
+- Fix one thing without a scan: `.\RepairKit-Console.ps1 -Scan None -Fix Print.Spooler`
+- Labor times on the customer report come from `labor-times.json` (edit to match your shop's rates).

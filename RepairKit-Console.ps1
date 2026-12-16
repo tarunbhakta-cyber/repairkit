@@ -1,0 +1,177 @@
+<#
+.SYNOPSIS
+    RepairKit console runner: scan, approve fixes, repair, verify, customer report.
+    The GUI (Plan 3) replaces this for techs. This stays for scripted use and tests.
+#>
+[CmdletBinding()]
+param(
+    [string]$Ticket,
+    [ValidateSet('Quick', 'Full', 'None')][string]$Scan = 'Quick',
+    [string[]]$Fix = @(),
+    [switch]$Yes,
+    [string]$OverrideReason,
+    [string]$Resume,
+    [switch]$ListFixes,
+    [switch]$SkipRestorePoint,
+    [switch]$NoAdminCheck,
+    [string]$FixesPath,
+    [string]$OutputRoot,
+    [string]$ReportFolder,
+    [string]$LaborTimesPath
+)
+
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $PSCommandPath
+foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport') {
+    Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
+}
+if (-not $FixesPath) { $FixesPath = Join-Path $here 'fixes' }
+if (-not $OutputRoot) { $OutputRoot = Join-Path $here 'output' }
+if (-not $LaborTimesPath) { $LaborTimesPath = Join-Path $here 'labor-times.json' }
+
+$library = @(Get-FixLibrary -Path $FixesPath)
+
+if ($ListFixes) {
+    $library | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Risk = $_.Risk; Area = $_.Area; Title = $_.Title } } | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+    exit 0
+}
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin -and -not $NoAdminCheck) {
+    Write-Host 'RepairKit must run as Administrator. Use RepairKit.cmd.' -ForegroundColor Red
+    exit 1
+}
+
+function Confirm-Tech {
+    param([string]$Message)
+    if ($Yes) { return $true }
+    $a = Read-Host "$Message [Y/n]"
+    return ($a -eq '' -or $a -match '^[Yy]')
+}
+
+$labor = Read-LaborTable -Path $LaborTimesPath
+if (-not $ReportFolder) { $ReportFolder = Get-UserDownloadsFolder -User (Get-InteractiveUser) }
+New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
+
+try {
+    # ---- Session: resume or new ----
+    $findings = @()
+    $flags = [pscustomobject]@{ BackupNow = @(); Bench = @() }
+    if ($Resume) {
+        $session = Read-RepairSession -Directory $Resume
+        Unregister-ResumeTask
+        Write-Host "Resuming session $($session.Ticket) after restart." -ForegroundColor Cyan
+        $selectedIds = @($session.Plan)
+    } else {
+        $open = Get-UnfinishedSession -OutputRoot $OutputRoot
+        if ($open -and (Confirm-Tech "An unfinished session ($($open.Ticket), $($open.State)) exists. Resume it instead?")) {
+            $session = $open
+            $selectedIds = @($session.Plan)
+            $Resume = $session.Directory
+        } else {
+            $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket
+            $session.ScanType = $Scan
+            Save-RepairSession $session
+        }
+    }
+    Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder | Out-Null
+    Save-RepairSession $session
+
+    # ---- Scan ----
+    if (-not $Resume -and $Scan -ne 'None') {
+        Write-Host "Running $Scan diagnostic scan..." -ForegroundColor Cyan
+        $collectArgs = @{ OutputRoot = (Join-Path $session.Directory 'evidence'); PassThru = $true; Intake = @{ Ticket = $Ticket } }
+        if ($Scan -eq 'Full') { $collectArgs.RunHealthChecks = $true }
+        $pkg = & (Join-Path $here 'engine\Collect-RepairDiagnostics.ps1') @collectArgs | Where-Object { $_ -and $_.PSObject.Properties['FolderPath'] } | Select-Object -Last 1
+        $source = $pkg.FolderPath
+        if ($pkg.ZipPath) { $source = $pkg.ZipPath }
+        $analysis = & (Join-Path $here 'engine\Analyze-RepairDiagnostics.ps1') -Path $source -OutputPath (Join-Path $session.Directory 'analysis.md') -PassThru | Where-Object { $_ -and $_.PSObject.Properties['FindingsPath'] } | Select-Object -Last 1
+        $doc = Get-Content -LiteralPath $analysis.FindingsPath -Raw | ConvertFrom-Json
+        $findings = @($doc.findings)
+        $flags = $doc.flags
+        $session.Attention = @(@($flags.BackupNow) + @($flags.Bench) | Where-Object { $_ } | ForEach-Object { "Hardware check: $_" })
+        Save-RepairSession $session
+        Write-Host "Most likely cause: $($doc.topCause) (confidence $($doc.confidence))" -ForegroundColor Yellow
+    }
+
+    # ---- Choose fixes (tech approves) ----
+    if (-not $Resume) {
+        $recommended = @(Get-RecommendedFixIds -Library $library -FindingKeys @($findings | ForEach-Object { $_.Key }))
+        $candidates = @(@($recommended) + @($Fix) | Where-Object { $_ } | Select-Object -Unique)
+        $selectedIds = @()
+        foreach ($id in $candidates) {
+            $f = $library | Where-Object { $_.Id -eq $id } | Select-Object -First 1
+            if (-not $f) { Write-Host "Unknown fix: $id" -ForegroundColor Red; continue }
+            $why = ''
+            try { $why = (& $f.Detect @{}).Why } catch { $why = "check failed: $($_.Exception.Message)" }
+            if (Confirm-Tech ("Apply '{0}' (risk {1})? {2}" -f $f.Title, $f.Risk, $why)) { $selectedIds += $id }
+        }
+    }
+    if ($selectedIds.Count -eq 0) {
+        Write-Host 'No fixes selected.' -ForegroundColor Yellow
+        $session.State = 'Completed'; $session.FinishedAt = (Get-Date).ToString('o'); Save-RepairSession $session
+        $path = Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder -Final
+        Save-RepairSession $session
+        Write-Host "Customer report: $path" -ForegroundColor Green
+        exit 0
+    }
+    $plan = @(Resolve-FixPlan -Library $library -SelectedIds $selectedIds)
+
+    # ---- Safety gate ----
+    $gate = Test-SafetyGate -Flags $flags -OverrideReason $OverrideReason -Plan $plan
+    if (-not $gate.Allowed) {
+        Write-Host $gate.Reason -ForegroundColor Red
+        if ($Yes) { exit 2 }
+        $reason = Read-Host 'Type a reason to override (or press Enter to stop)'
+        if (-not $reason) { exit 2 }
+        $gate = Test-SafetyGate -Flags $flags -OverrideReason $reason -Plan $plan
+        $session.Override = $reason
+    }
+
+    # ---- Restore point ----
+    if (-not $Resume -and -not $SkipRestorePoint) {
+        $rp = New-SafetyRestorePoint -Description "Before PC service $($session.Ticket)"
+        $session.RestorePoint = $rp.Message
+        Save-RepairSession $session
+        if (-not $rp.Created) {
+            Write-Host "Restore point could not be created: $($rp.Message)" -ForegroundColor Red
+            if ($Yes) { exit 2 }
+            $reason = Read-Host 'Type a reason to continue without a restore point (or press Enter to stop)'
+            if (-not $reason) { exit 2 }
+            $session.Override = "$($session.Override) | No restore point: $reason"
+        }
+    }
+
+    # ---- Run ----
+    $context = @{
+        SessionDirectory = $session.Directory
+        TestInternet = { Test-Internet }
+        Confirm = { param($m) Confirm-Tech $m }
+        Log = { param($r) Write-ActionLog -Session $session -Record $r; if ($r.status) { Write-Host ("  {0} {1} {2}" -f $r.fix, $r.step, $r.status) } }
+        OnReport = { Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder | Out-Null }
+        ToolsDir = (Join-Path $here 'tools')
+        Findings = $findings
+    }
+    $state = Invoke-RepairPlan -Session $session -Plan $plan -Context $context -LauncherPath $PSCommandPath -LockedIds $gate.LockedIds
+    $final = ($state -eq 'Completed')
+    $path = Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder -Final:$final
+    Save-RepairSession $session
+
+    foreach ($r in @($session.Results)) { Write-Host ("{0,-22} {1,-13} {2}" -f $r.Id, $r.Status, $r.Message) }
+    Write-Host "Customer report: $path" -ForegroundColor Green
+    if ($state -eq 'PendingReboot') {
+        Write-Host 'A restart is required. RepairKit will continue automatically after sign-in.' -ForegroundColor Yellow
+        exit 3
+    }
+    exit 0
+} catch {
+    Write-Host "RepairKit error: $($_.Exception.Message)" -ForegroundColor Red
+    try {
+        if ($session) {
+            $session.Attention = @(@($session.Attention) + 'Service was interrupted before completion.')
+            Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder | Out-Null
+            Save-RepairSession $session
+        }
+    } catch { }
+    exit 1
+}
