@@ -1,0 +1,5 @@
+[
+ {"TimeCreated":"2026-11-20T09:00:00-05:00","Id":6005,"Level":4,"ProviderName":"EventLog","Message":"The Event log service was started."},
+ {"TimeCreated":"2026-11-25T15:55:03-05:00","Id":1074,"Level":4,"ProviderName":"User32","Message":"initiated the power off"},
+ {"TimeCreated":"2026-12-02T10:15:39-05:00","Id":41,"Level":1,"ProviderName":"Microsoft-Windows-Kernel-Power","Message":"rebooted without cleanly shutting down","EventData":{"BugcheckCode":"0","PowerButtonTimestamp":"0"}}
+]

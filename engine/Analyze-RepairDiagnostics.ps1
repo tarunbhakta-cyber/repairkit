@@ -206,6 +206,7 @@ if (-not $OutputPath) {
     }
 }
 $HtmlPath = [System.IO.Path]::ChangeExtension($OutputPath, ".html")
+$FindingsPath = [System.IO.Path]::ChangeExtension($OutputPath, ".findings.json")
 
 $metadata = Read-JsonFile (Join-Path $root "collection-metadata.json")
 $intake = Read-JsonFile (Join-Path $root "intake.json")
@@ -732,6 +733,7 @@ $groups = foreach ($g in ($script:Findings | Group-Object { "$($_.Cause)|$($_.Ke
     }
     $sample = ($items | Sort-Object @{ e = "Points"; Descending = $true }, @{ e = "Time"; Descending = $false } | Select-Object -First 1).Text
     [pscustomobject]@{
+        Key = $items[0].Key
         Cause = $items[0].Cause
         Score = [int][math]::Round($base * $mult * $recency)
         Count = $count
@@ -923,6 +925,16 @@ if ($metadata) {
 }
 
 $topEvidence = @($groups | Sort-Object @{ e = "Score"; Descending = $true }, @{ e = "Cause"; Descending = $false }, @{ e = "Text"; Descending = $false } | Select-Object -First 40)
+
+$findingsDoc = [ordered]@{
+    topCause = $topLabel
+    confidence = $confidence
+    flags = [ordered]@{ BackupNow = @($script:Flags.BackupNow); Bench = @($script:Flags.Bench) }
+    findings = @($groups | Where-Object { $_ } | Sort-Object Score -Descending | ForEach-Object {
+        [ordered]@{ Key = [string]$_.Key; Cause = $_.Cause; Score = $_.Score; Text = [string]$_.Text }
+    })
+}
+ConvertTo-Json -InputObject $findingsDoc -Depth 5 | Set-Content -LiteralPath $FindingsPath -Encoding UTF8
 
 # ---------------------------------------------------------------------------------------------
 # Markdown report
@@ -1129,6 +1141,7 @@ if ($PassThru) {
     [pscustomobject]@{
         MarkdownPath = $OutputPath
         HtmlPath = $HtmlPath
+        FindingsPath = $FindingsPath
         TopCause = $topLabel
         Confidence = $confidence
         HardwarePercent = $hardwarePct
