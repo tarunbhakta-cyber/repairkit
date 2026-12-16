@@ -143,3 +143,30 @@ Describe 'Customer report hardening' {
         $leftovers.Count | Should -Be 0
     }
 }
+
+Describe 'Read-LaborTable validation' {
+    It 'accepts the shipped labor-times.json' {
+        $t = Read-LaborTable -Path (Join-Path $PSScriptRoot '..\..\labor-times.json')
+        $t.scan.Quick | Should -BeOfType [int]
+    }
+    It 'accepts zero and a fix default' {
+        $p = Join-Path $TestDrive 'ok.json'
+        Set-Content -LiteralPath $p -Value '{ "scan": { "None": 0 }, "fixes": { "A.B": { "default": 5, "Step": 0 } } }' -Encoding ASCII
+        (Read-LaborTable -Path $p).fixes.'A.B'.default | Should -Be 5
+    }
+    It 'throws naming the bad key for <Name>' -ForEach @(
+        @{ Name = 'a negative scan value'; Json = '{ "scan": { "Quick": -5 }, "fixes": {} }'; Key = 'scan.Quick' }
+        @{ Name = 'a string scan value'; Json = '{ "scan": { "Full": "60" }, "fixes": {} }'; Key = 'scan.Full' }
+        @{ Name = 'a fractional step value'; Json = '{ "scan": {}, "fixes": { "A.B": { "Step one": 2.5 } } }'; Key = 'fixes.A.B.Step one' }
+        @{ Name = 'a null step value'; Json = '{ "fixes": { "A.B": { "default": null } } }'; Key = 'fixes.A.B.default' }
+        @{ Name = 'a boolean step value'; Json = '{ "fixes": { "A.B": { "x": true } } }'; Key = 'fixes.A.B.x' }
+        @{ Name = 'a fix that is not an object'; Json = '{ "fixes": { "A.B": 10 } }'; Key = 'fixes.A.B' }
+    ) {
+        $p = Join-Path $TestDrive 'bad.json'
+        Set-Content -LiteralPath $p -Value $Json -Encoding ASCII
+        $err = $null
+        try { Read-LaborTable -Path $p | Out-Null } catch { $err = $_.Exception.Message }
+        $err | Should -Not -BeNullOrEmpty
+        $err | Should -BeLike "*'$Key'*"
+    }
+}

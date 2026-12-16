@@ -1,8 +1,31 @@
 Set-StrictMode -Version 2.0
 
+function Test-LaborMinutes {
+    param($Value, [string]$Key)
+    $isInt = ($Value -is [int]) -or ($Value -is [long])
+    if (-not $isInt -or $Value -lt 0 -or $Value -gt [int]::MaxValue) {
+        throw "Labor table: '$Key' must be a whole number of minutes, 0 or more (found '$Value')."
+    }
+}
+
 function Read-LaborTable {
     param([Parameter(Mandatory)][string]$Path)
-    Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $table = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if (-not ($table -is [pscustomobject])) { throw "Labor table: $Path must contain a JSON object." }
+    $scan = $table.PSObject.Properties['scan']
+    if ($scan -and $null -ne $scan.Value) {
+        if (-not ($scan.Value -is [pscustomobject])) { throw "Labor table: 'scan' must be an object of minute values." }
+        foreach ($p in $scan.Value.PSObject.Properties) { Test-LaborMinutes $p.Value "scan.$($p.Name)" }
+    }
+    $fixes = $table.PSObject.Properties['fixes']
+    if ($fixes -and $null -ne $fixes.Value) {
+        if (-not ($fixes.Value -is [pscustomobject])) { throw "Labor table: 'fixes' must be an object of fix ids." }
+        foreach ($f in $fixes.Value.PSObject.Properties) {
+            if (-not ($f.Value -is [pscustomobject])) { throw "Labor table: 'fixes.$($f.Name)' must be an object of step minute values." }
+            foreach ($p in $f.Value.PSObject.Properties) { Test-LaborMinutes $p.Value "fixes.$($f.Name).$($p.Name)" }
+        }
+    }
+    $table
 }
 
 function Get-PropValue {
