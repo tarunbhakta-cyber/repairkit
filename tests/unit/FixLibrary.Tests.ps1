@@ -142,3 +142,24 @@ Describe 'Get-RecommendedFixIds' {
         $r.Count | Should -Be 0
     }
 }
+
+Describe 'Fix scriptblocks loaded by Get-FixLibrary' {
+    It 'find Invoke-Tool with only FixLibrary imported' {
+        $dir = Join-Path $TestDrive 'scope'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $dir 'Scope.Probe.ps1') -Encoding ASCII -Value @'
+@{
+    Id = 'Scope.Probe'; Title = 'Probe'; Summary = 's'; Area = 'A'; Risk = 'Low'
+    Detect = { @{ Applies = [bool](Get-Command Invoke-Tool -ErrorAction SilentlyContinue); Why = '' } }
+    Steps = @(@{ Name = 'x'; Run = { } })
+    Verify = { @{ Passed = $true; Detail = '' } }
+}
+'@
+        $lib = Join-Path $PSScriptRoot '..\..\engine\FixLibrary.psm1'
+        $cmd = "Import-Module '$lib'; `$f = @(Get-FixLibrary -Path '$dir'); [string](& `$f[0].Detect @{}).Applies; [string][bool](Get-Module Common)"
+        $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $cmd)
+        $out[0] | Should -Be 'True'
+        # Common is not imported into the caller's (global) scope, only into FixLibrary's.
+        $out[1] | Should -Be 'False'
+    }
+}

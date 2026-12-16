@@ -74,3 +74,25 @@ Describe 'Test-Internet' {
         Test-Internet | Should -BeTrue
     }
 }
+
+Describe 'Get-InteractiveUser profile path' {
+    BeforeEach {
+        $script:me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        Mock Get-CimInstance -ModuleName Common { [pscustomobject]@{ UserName = $script:me } }
+    }
+    It 'returns a null ProfilePath under StrictMode when the profile key has no ProfileImagePath' {
+        Mock Get-ItemProperty -ModuleName Common { [pscustomobject]@{ Other = 1 } }
+        $u = Get-InteractiveUser
+        $u.UserName | Should -Be $script:me
+        $u.Sid | Should -Not -BeNullOrEmpty
+        $u.ProfilePath | Should -BeNullOrEmpty
+    }
+    It 'returns a null ProfilePath when the profile key is missing' {
+        Mock Get-ItemProperty -ModuleName Common { $null }
+        (Get-InteractiveUser).ProfilePath | Should -BeNullOrEmpty
+    }
+    It 'returns the ProfileImagePath when present' {
+        Mock Get-ItemProperty -ModuleName Common { [pscustomobject]@{ ProfileImagePath = 'C:\Users\Someone' } }
+        (Get-InteractiveUser).ProfilePath | Should -Be 'C:\Users\Someone'
+    }
+}

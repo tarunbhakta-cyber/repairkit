@@ -1,4 +1,6 @@
 Set-StrictMode -Version 2.0
+# Fix scriptblocks loaded here run in this module's scope, so they find Invoke-Tool without a global import.
+Import-Module (Join-Path $PSScriptRoot 'Common.psm1')
 
 function Test-FixDefinition {
     [CmdletBinding()]

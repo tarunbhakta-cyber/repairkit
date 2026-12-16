@@ -111,7 +111,9 @@ function Get-InteractiveUser {
     } catch {
         return $null
     }
-    $profilePath = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction SilentlyContinue).ProfileImagePath
+    $profilePath = $null
+    $profileKey = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction SilentlyContinue
+    if ($profileKey -and $profileKey.PSObject.Properties['ProfileImagePath']) { $profilePath = $profileKey.ProfileImagePath }
     [pscustomobject]@{ UserName = $name; Sid = $sid; ProfilePath = $profilePath }
 }
 
