@@ -137,8 +137,8 @@ Write-Host ""
 # Collect
 # ---------------------------------------------------------------------------------------------
 
-$collector = Join-Path $here "Collect-RepairDiagnostics.ps1"
-$analyzer = Join-Path $here "Analyze-RepairDiagnostics.ps1"
+$collector = Join-Path $here "engine\Collect-RepairDiagnostics.ps1"
+$analyzer = Join-Path $here "engine\Analyze-RepairDiagnostics.ps1"
 foreach ($required in $collector, $analyzer) {
     if (-not (Test-Path -LiteralPath $required)) {
         Write-Host "Missing file: $required. Copy the whole repair folder, not just this script." -ForegroundColor Red

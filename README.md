@@ -67,12 +67,12 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\Start-RepairDiagnostics.ps1 -Full -NoPrompt -Ticket 1042 -Symptom "Random restarts while gaming"
 
 # Collector only
-.\Collect-RepairDiagnostics.ps1 -RunHealthChecks            # full
-.\Collect-RepairDiagnostics.ps1 -IncludeDumps:$false        # skip copying crash dumps
-.\Collect-RepairDiagnostics.ps1 -DaysBack 60                # look further back
+.\engine\Collect-RepairDiagnostics.ps1 -RunHealthChecks            # full
+.\engine\Collect-RepairDiagnostics.ps1 -IncludeDumps:$false        # skip copying crash dumps
+.\engine\Collect-RepairDiagnostics.ps1 -DaysBack 60                # look further back
 
 # Analyze an existing package (ZIP or extracted folder)
-.\Analyze-RepairDiagnostics.ps1 -Path .\diagnostic-output\RepairDiag-PC-DATE.zip -Open
+.\engine\Analyze-RepairDiagnostics.ps1 -Path .\diagnostic-output\RepairDiag-PC-DATE.zip -Open
 ```
 
 Both scripts run on Windows PowerShell 5.1 (built into Windows 10/11) and PowerShell 7. They do not use `wmic`, which is removed from current Windows 11 builds.
