@@ -34,6 +34,15 @@ Describe 'Registry snapshot' {
         $k.GetValueKind('E') | Should -Be 'ExpandString'
         @($k.GetValue('M')) | Should -Be @('a', 'b')
     }
+    It 'reports a failed value removal instead of hiding it' {
+        $m = New-Snapshot -Directory $TestDrive -Name 'reg4' -Items @(@{ Type = 'Registry'; Path = $script:key; Value = 'Doomed' })
+        New-ItemProperty -Path $script:key -Name 'Doomed' -Value 'x' -PropertyType String -Force | Out-Null
+        Mock Remove-ItemProperty -ModuleName Snapshot { param([string]$ErrorAction = 'Continue') Write-Error 'simulated denial' -ErrorAction $ErrorAction }
+        $r = Restore-Snapshot -ManifestPath $m
+        Remove-ItemProperty -Path $script:key -Name 'Doomed' -ErrorAction SilentlyContinue
+        $r.Success | Should -BeFalse
+        $r.Errors[0] | Should -Match 'simulated denial'
+    }
 }
 
 Describe 'File snapshot' {
@@ -51,6 +60,23 @@ Describe 'File snapshot' {
         Set-Content -LiteralPath $f -Value 'created'
         Restore-Snapshot -ManifestPath $m | Out-Null
         Test-Path -LiteralPath $f | Should -BeFalse
+    }
+    It 'reports failure when a file cannot be restored' {
+        $f = Join-Path $TestDrive 'locked.txt'
+        Set-Content -LiteralPath $f -Value 'original'
+        $m = New-Snapshot -Directory $TestDrive -Name 'file3' -Items @(@{ Type = 'File'; Path = $f })
+        Set-Content -LiteralPath $f -Value 'changed'
+        $lock = [System.IO.File]::Open($f, 'Open', 'ReadWrite', 'None')
+        try { $r = Restore-Snapshot -ManifestPath $m } finally { $lock.Close() }
+        $r.Success | Should -BeFalse
+        $r.Errors[0] | Should -Match ([regex]::Escape($f))
+    }
+    It 'never removes a directory found at a path recorded as absent' {
+        $d = Join-Path $TestDrive 'dirpath'
+        $m = New-Snapshot -Directory $TestDrive -Name 'file4' -Items @(@{ Type = 'File'; Path = $d })
+        New-Item -ItemType Directory -Path $d | Out-Null
+        Restore-Snapshot -ManifestPath $m | Out-Null
+        Test-Path -LiteralPath $d -PathType Container | Should -BeTrue
     }
 }
 

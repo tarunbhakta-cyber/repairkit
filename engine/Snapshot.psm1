@@ -86,7 +86,10 @@ function Restore-Snapshot {
                         }
                         New-ItemProperty -LiteralPath $e.Path -Name $e.Value -Value $data -PropertyType $e.Kind -Force | Out-Null
                     } elseif (Test-Path -LiteralPath $e.Path) {
-                        Remove-ItemProperty -LiteralPath $e.Path -Name $e.Value -ErrorAction SilentlyContinue
+                        $key = Get-Item -LiteralPath $e.Path
+                        if ($key.GetValueNames() -contains $e.Value) {
+                            Remove-ItemProperty -LiteralPath $e.Path -Name $e.Value -ErrorAction Stop
+                        }
                     }
                 }
                 'Service' {
@@ -100,11 +103,11 @@ function Restore-Snapshot {
                 }
                 'File' {
                     if ($e.Exists) { Copy-Item -LiteralPath $e.Copy -Destination $e.Path -Force -ErrorAction Stop }
-                    elseif (Test-Path -LiteralPath $e.Path) { Remove-Item -LiteralPath $e.Path -Force -ErrorAction Stop }
+                    elseif (Test-Path -LiteralPath $e.Path -PathType Leaf) { Remove-Item -LiteralPath $e.Path -Force -ErrorAction Stop }
                 }
             }
         } catch {
-            $target = if ($e.Type -eq 'Service') { $e.Name } else { "$($e.Path) $($e.PSObject.Properties['Value'].Value)" }
+            $target = switch ($e.Type) { 'Service' { $e.Name } 'Registry' { "$($e.Path) $($e.Value)" } default { $e.Path } }
             $errors.Add("$($e.Type) ${target}: $($_.Exception.Message)")
         }
     }
