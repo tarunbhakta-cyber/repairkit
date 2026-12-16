@@ -76,3 +76,59 @@ Describe 'Write-CustomerReport' {
         Get-Content -LiteralPath $html -Raw | Should -Match 'Service in progress'
     }
 }
+
+Describe 'Customer report hardening' {
+    It 'never shows raw engine messages for skipped or failed results' {
+        $s = New-ReportSession
+        $s.Results += [pscustomobject]@{ Id = 'Chk.Wmi'; Title = 'WMI check'; Summary = 'Checked WMI.'; Status = 'Skipped'; Message = 'Check failed: wmi broken'; Steps = @() }
+        $s.Results += [pscustomobject]@{ Id = 'Rb.Test'; Title = 'Rollback test'; Summary = 'Tested rollback.'; Status = 'Failed'; Message = 'Rollback failed after x'; Steps = @() }
+        $html = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $TestDrive -Final
+        $txt = [System.IO.Path]::ChangeExtension($html, '.txt')
+        $all = (Get-Content -LiteralPath $html -Raw) + (Get-Content -LiteralPath $txt -Raw)
+        $all | Should -Not -Match 'Check failed'
+        $all | Should -Not -Match 'Rollback failed'
+        $all | Should -Not -Match 'wmi broken'
+        $all | Should -Match 'Not performed - not needed at this time'
+    }
+    It 'maps the no internet and locked messages to fixed phrases' {
+        $s = New-ReportSession
+        $s.Results += [pscustomobject]@{ Id = 'Net.A'; Title = 'Net A'; Summary = 'A.'; Status = 'Skipped'; Message = 'No internet connection.'; Steps = @() }
+        $s.Results += [pscustomobject]@{ Id = 'Disk.B'; Title = 'Disk B'; Summary = 'B.'; Status = 'Skipped'; Message = 'Locked: hardware problem detected.'; Steps = @() }
+        $html = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $TestDrive -Final
+        $content = Get-Content -LiteralPath $html -Raw
+        $content | Should -Match 'Not performed - no internet connection was available'
+        $content | Should -Match 'Not performed - postponed until the hardware issue below is resolved'
+        $content | Should -Not -Match 'Locked: hardware problem detected'
+    }
+    It 'uses case-sensitive labels for Labor and Total labor' {
+        $html = Write-CustomerReport -Session (New-ReportSession) -LaborTable (New-Labor) -Folder $TestDrive -Final
+        $content = Get-Content -LiteralPath $html -Raw
+        $content | Should -MatchExactly '>Labor<'
+        $content | Should -MatchExactly 'Total labor: '
+    }
+    It 'tolerates a labor table with no fixes, scan or chargeFailedAttempts' {
+        $s = New-ReportSession
+        $html = Write-CustomerReport -Session $s -LaborTable ([pscustomobject]@{}) -Folder $TestDrive -Final
+        Get-Content -LiteralPath $html -Raw | Should -Match 'Total labor: 0 min'
+    }
+    It 'does not charge failed steps when chargeFailedAttempts is the string false' {
+        $lt = New-Labor
+        $lt.chargeFailedAttempts = 'false'
+        Get-FixLaborMinutes -Result (New-ReportSession).Results[1] -LaborTable $lt | Should -Be 0
+    }
+    It 'reuses the same file for a differently cased folder with a trailing backslash' {
+        $s = New-ReportSession
+        $first = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $TestDrive
+        $second = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder (($TestDrive.ToUpperInvariant()) + '\') -Final
+        $second | Should -Be $first
+    }
+    It 'leaves no tmp or bak files after repeated writes' {
+        $dir = Join-Path $TestDrive 'atomic'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $s = New-ReportSession
+        [void](Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $dir)
+        [void](Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $dir -Final)
+        $leftovers = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -match '\.(tmp|bak)$' })
+        $leftovers.Count | Should -Be 0
+    }
+}

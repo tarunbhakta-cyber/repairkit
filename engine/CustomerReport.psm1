@@ -15,10 +15,12 @@ function Get-PropValue {
 
 function Get-FixLaborMinutes {
     param([Parameter(Mandatory)]$Result, [Parameter(Mandatory)]$LaborTable)
-    $table = Get-PropValue $LaborTable.fixes $Result.Id
+    $fixes = Get-PropValue $LaborTable 'fixes'
+    $table = Get-PropValue $fixes $Result.Id
+    $chargeFailed = (Get-PropValue $LaborTable 'chargeFailedAttempts') -eq $true
     $total = 0
     foreach ($step in @($Result.Steps | Where-Object { $_ })) {
-        $charge = ($step.Status -eq 'Completed') -or ($step.Status -eq 'Failed' -and $LaborTable.chargeFailedAttempts)
+        $charge = ($step.Status -eq 'Completed') -or ($step.Status -eq 'Failed' -and $chargeFailed)
         if (-not $charge) { continue }
         $min = Get-PropValue $table $step.Name
         if ($null -eq $min) { $min = Get-PropValue $table 'default' }
@@ -41,9 +43,31 @@ function Get-CustomerStatusText {
     switch ($Result.Status) {
         'Fixed' { 'Completed' }
         'NotNeeded' { 'Checked - no problem found' }
-        'Skipped' { "Not performed - $($Result.Message)" }
+        'Skipped' {
+            $m = [string](Get-PropValue $Result 'Message')
+            if ($m -eq 'No internet connection.') { 'Not performed - no internet connection was available' }
+            elseif ($m -like 'Locked:*') { 'Not performed - postponed until the hardware issue below is resolved' }
+            else { 'Not performed - not needed at this time' }
+        }
         'PendingReboot' { 'In progress - restart required' }
         default { 'Could not be completed - see recommendations below' }
+    }
+}
+
+function Write-AtomicFile {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Content,
+        [Parameter(Mandatory)][System.Text.Encoding]$Encoding
+    )
+    $tmp = $Path + '.tmp'
+    $bak = $Path + '.bak'
+    [System.IO.File]::WriteAllText($tmp, $Content, $Encoding)
+    if ([System.IO.File]::Exists($Path)) {
+        [System.IO.File]::Replace($tmp, $Path, $bak)
+        Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+    } else {
+        [System.IO.File]::Move($tmp, $Path)
     }
 }
 
@@ -55,7 +79,13 @@ function Write-CustomerReport {
         [Parameter(Mandatory)][string]$Folder,
         [switch]$Final
     )
-    if (-not $Session.CustomerReportPath -or (Split-Path $Session.CustomerReportPath -Parent) -ne $Folder) {
+    $folderNorm = [IO.Path]::GetFullPath($Folder).TrimEnd('\')
+    $sameFolder = $false
+    if ($Session.CustomerReportPath) {
+        $prevFolder = [IO.Path]::GetFullPath((Split-Path $Session.CustomerReportPath -Parent)).TrimEnd('\')
+        $sameFolder = [string]::Equals($prevFolder, $folderNorm, [StringComparison]::OrdinalIgnoreCase)
+    }
+    if (-not $sameFolder) {
         $Session.CustomerReportPath = Join-Path $Folder ("PC Service Report - {0}.html" -f (Get-Date -Format 'yyyy-MM-dd HHmm'))
     }
     $htmlPath = $Session.CustomerReportPath
@@ -65,7 +95,7 @@ function Write-CustomerReport {
     $rows = New-Object System.Collections.Generic.List[object]
     $scanType = [string]$Session.ScanType
     if ($scanType -and $scanType -ne 'None') {
-        $scanMin = [int](Get-PropValue $LaborTable.scan $scanType)
+        $scanMin = [int](Get-PropValue (Get-PropValue $LaborTable 'scan') $scanType)
         $rows.Add([pscustomobject]@{ Title = "$scanType diagnostic scan"; Summary = 'Checked hardware health, system logs, storage, security and stability.'; Status = 'Completed'; Minutes = $scanMin })
     }
     foreach ($r in @($Session.Results | Where-Object { $_ })) {
@@ -127,8 +157,8 @@ function Write-CustomerReport {
     }
 
     $utf8 = New-Object System.Text.UTF8Encoding($true)
-    [System.IO.File]::WriteAllText($htmlPath, $sb.ToString(), $utf8)
-    [System.IO.File]::WriteAllText($txtPath, $txt.ToString(), $utf8)
+    Write-AtomicFile -Path $htmlPath -Content $sb.ToString() -Encoding $utf8
+    Write-AtomicFile -Path $txtPath -Content $txt.ToString() -Encoding $utf8
     $htmlPath
 }
 
