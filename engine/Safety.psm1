@@ -28,9 +28,10 @@ function New-SafetyRestorePoint {
     try {
         Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction Stop
         New-ItemProperty -LiteralPath $key -Name $name -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-        Checkpoint-Computer -Description $Description -RestorePointType MODIFY_SETTINGS -ErrorAction Stop -WarningVariable rpWarn -WarningAction SilentlyContinue
-        if (@($rpWarn).Count -gt 0) {
-            return [pscustomobject]@{ Created = $false; Message = (@($rpWarn) -join " ") }
+        $rpOut = @(Checkpoint-Computer -Description $Description -RestorePointType MODIFY_SETTINGS -ErrorAction Stop 3>&1)
+        $rpWarn = @($rpOut | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+        if ($rpWarn.Count -gt 0) {
+            return [pscustomobject]@{ Created = $false; Message = (@($rpWarn | ForEach-Object { $_.Message }) -join " ") }
         }
         [pscustomobject]@{ Created = $true; Message = "Restore point created: $Description" }
     } catch {
