@@ -92,21 +92,64 @@ Describe 'File snapshot' {
 }
 
 Describe 'Service snapshot' {
+    BeforeEach {
+        & (Get-Module Snapshot) { $script:ServiceWaitMs = 200; $script:ServicePollMs = 10 }
+        Mock Start-Service -ModuleName Snapshot { throw 'unbounded Start-Service must not be used' }
+        Mock Stop-Service -ModuleName Snapshot { throw 'unbounded Stop-Service must not be used' }
+    }
+    AfterAll { & (Get-Module Snapshot) { $script:ServiceWaitMs = 30000; $script:ServicePollMs = 500 } }
     It 'restores delayed-auto start and running state via sc.exe' {
+        $script:fakeState = 'Running'
         Mock Get-ItemProperty -ModuleName Snapshot { [pscustomobject]@{ Start = 2; DelayedAutostart = 1 } }
-        Mock Get-Service -ModuleName Snapshot { [pscustomobject]@{ Name = 'FakeSvc'; Status = 'Running' } }
-        Mock Invoke-Tool -ModuleName Snapshot { [pscustomobject]@{ ExitCode = 0; Output = ''; TimedOut = $false; Duration = [TimeSpan]::Zero } }
-        Mock Start-Service -ModuleName Snapshot { }
+        Mock Get-Service -ModuleName Snapshot { [pscustomobject]@{ Name = 'FakeSvc'; Status = $script:fakeState } }
+        Mock Invoke-Tool -ModuleName Snapshot {
+            if (($ArgumentList -join ' ') -eq 'start FakeSvc') { $script:fakeState = 'Running' }
+            [pscustomobject]@{ ExitCode = 0; Output = ''; TimedOut = $false; Duration = [TimeSpan]::Zero }
+        }
         $m = New-Snapshot -Directory $TestDrive -Name 'svc1' -Items @(@{ Type = 'Service'; Name = 'FakeSvc' })
+        $script:fakeState = 'Stopped'
         (Restore-Snapshot -ManifestPath $m).Success | Should -BeTrue
         Should -Invoke Invoke-Tool -ModuleName Snapshot -Times 1 -ParameterFilter { ($ArgumentList -join ' ') -eq 'config FakeSvc start= delayed-auto' }
-        Should -Invoke Start-Service -ModuleName Snapshot -Times 1
+        Should -Invoke Invoke-Tool -ModuleName Snapshot -Times 1 -ParameterFilter { ($ArgumentList -join ' ') -eq 'start FakeSvc' }
+    }
+    It 'does not call sc.exe start or stop when the service is already in the saved state' {
+        Mock Get-ItemProperty -ModuleName Snapshot { [pscustomobject]@{ Start = 3 } }
+        Mock Get-Service -ModuleName Snapshot { [pscustomobject]@{ Name = 'FakeSvc'; Status = 'Running' } }
+        Mock Invoke-Tool -ModuleName Snapshot { [pscustomobject]@{ ExitCode = 0; Output = ''; TimedOut = $false; Duration = [TimeSpan]::Zero } }
+        $m = New-Snapshot -Directory $TestDrive -Name 'svc3' -Items @(@{ Type = 'Service'; Name = 'FakeSvc' })
+        (Restore-Snapshot -ManifestPath $m).Success | Should -BeTrue
+        Should -Invoke Invoke-Tool -ModuleName Snapshot -Times 1
+    }
+    It 'reports an error, without killing anything, when the service stays in StopPending' {
+        $script:fakeState = 'Stopped'
+        Mock Get-ItemProperty -ModuleName Snapshot { [pscustomobject]@{ Start = 4 } }
+        Mock Get-Service -ModuleName Snapshot { [pscustomobject]@{ Name = 'FakeSvc'; Status = $script:fakeState } }
+        Mock Invoke-Tool -ModuleName Snapshot { [pscustomobject]@{ ExitCode = 0; Output = 'STOP_PENDING'; TimedOut = $false; Duration = [TimeSpan]::Zero } }
+        $m = New-Snapshot -Directory $TestDrive -Name 'svc4' -Items @(@{ Type = 'Service'; Name = 'FakeSvc' })
+        $script:fakeState = 'StopPending'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r = Restore-Snapshot -ManifestPath $m
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 5
+        $r.Success | Should -BeFalse
+        $r.Errors[0] | Should -Match 'FakeSvc did not reach Stopped'
+        Should -Invoke Invoke-Tool -ModuleName Snapshot -Times 1 -ParameterFilter { ($ArgumentList -join ' ') -eq 'stop FakeSvc' }
+        Should -Invoke Invoke-Tool -ModuleName Snapshot -Times 0 -ParameterFilter { $FilePath -like 'taskkill*' }
+    }
+    It 'reports an error when the service is not Running by the deadline' {
+        $script:fakeState = 'Running'
+        Mock Get-ItemProperty -ModuleName Snapshot { [pscustomobject]@{ Start = 2 } }
+        Mock Get-Service -ModuleName Snapshot { [pscustomobject]@{ Name = 'FakeSvc'; Status = $script:fakeState } }
+        Mock Invoke-Tool -ModuleName Snapshot { [pscustomobject]@{ ExitCode = 0; Output = ''; TimedOut = $false; Duration = [TimeSpan]::Zero } }
+        $m = New-Snapshot -Directory $TestDrive -Name 'svc5' -Items @(@{ Type = 'Service'; Name = 'FakeSvc' })
+        $script:fakeState = 'StartPending'
+        $r = Restore-Snapshot -ManifestPath $m
+        $r.Success | Should -BeFalse
+        $r.Errors[0] | Should -Match 'FakeSvc did not reach Running'
     }
     It 'reports an error instead of throwing when sc.exe fails' {
         Mock Get-ItemProperty -ModuleName Snapshot { [pscustomobject]@{ Start = 4 } }
         Mock Get-Service -ModuleName Snapshot { [pscustomobject]@{ Name = 'FakeSvc'; Status = 'Stopped' } }
         Mock Invoke-Tool -ModuleName Snapshot { [pscustomobject]@{ ExitCode = 5; Output = 'Access is denied.'; TimedOut = $false; Duration = [TimeSpan]::Zero } }
-        Mock Stop-Service -ModuleName Snapshot { }
         $m = New-Snapshot -Directory $TestDrive -Name 'svc2' -Items @(@{ Type = 'Service'; Name = 'FakeSvc' })
         $r = Restore-Snapshot -ManifestPath $m
         $r.Success | Should -BeFalse
