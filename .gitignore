@@ -5,3 +5,4 @@ tools/*.iso
 tools/*.wim
 tools/*.esd
 .superpowers/
+.devmodules/
