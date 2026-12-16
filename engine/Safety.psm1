@@ -9,7 +9,7 @@ function Test-SafetyGate {
         return [pscustomobject]@{ Allowed = $true; Reason = ''; LockedIds = [string[]]@() }
     }
     $reason = (@($backup) + @($bench)) -join ' '
-    if (-not $OverrideReason) {
+    if ([string]::IsNullOrWhiteSpace($OverrideReason)) {
         return [pscustomobject]@{ Allowed = $false; Reason = "Hardware problem detected: $reason"; LockedIds = [string[]]@($Plan | ForEach-Object { $_.Id }) }
     }
     $locked = @()
@@ -27,8 +27,11 @@ function New-SafetyRestorePoint {
     if ($item) { $old = $item.$name }
     try {
         Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction Stop
-        New-ItemProperty -LiteralPath $key -Name $name -Value 0 -PropertyType DWord -Force | Out-Null
-        Checkpoint-Computer -Description $Description -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+        New-ItemProperty -LiteralPath $key -Name $name -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        Checkpoint-Computer -Description $Description -RestorePointType MODIFY_SETTINGS -ErrorAction Stop -WarningVariable rpWarn -WarningAction SilentlyContinue
+        if (@($rpWarn).Count -gt 0) {
+            return [pscustomobject]@{ Created = $false; Message = (@($rpWarn) -join " ") }
+        }
         [pscustomobject]@{ Created = $true; Message = "Restore point created: $Description" }
     } catch {
         [pscustomobject]@{ Created = $false; Message = $_.Exception.Message }
@@ -36,7 +39,7 @@ function New-SafetyRestorePoint {
         if ($null -eq $old) {
             Remove-ItemProperty -LiteralPath $key -Name $name -ErrorAction SilentlyContinue
         } else {
-            New-ItemProperty -LiteralPath $key -Name $name -Value $old -PropertyType DWord -Force | Out-Null
+            New-ItemProperty -LiteralPath $key -Name $name -Value $old -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
         }
     }
 }

@@ -210,7 +210,7 @@ function Invoke-RepairPlan {
             # NextStep came from disk: never trust it blindly.
             $valid = $true
             try { $start = [int]$previous.NextStep } catch { $valid = $false }
-            if ($valid -and ($start -lt 0 -or $start -ge @($fix.Steps).Count)) { $valid = $false }
+            if ($valid -and ($start -lt 0 -or $start -gt @($fix.Steps).Count)) { $valid = $false }
             if (-not $valid) {
                 $bad = [pscustomobject]@{
                     Id = $fix.Id; Title = $fix.Title; Summary = $fix.Summary; Status = 'Failed'

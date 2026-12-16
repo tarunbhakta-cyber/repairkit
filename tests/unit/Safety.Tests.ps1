@@ -28,6 +28,14 @@ Describe 'Test-SafetyGate' {
     }
 }
 
+Describe 'Test-SafetyGate blank override' {
+    It 'treats a whitespace-only override as missing' {
+        $g = Test-SafetyGate -Flags ([pscustomobject]@{ BackupNow = @('SMART failing'); Bench = @() }) -OverrideReason '   ' -Plan $script:plan
+        $g.Allowed | Should -BeFalse
+        $g.LockedIds | Should -Be @('WU.Repair', 'Net.Reset')
+    }
+}
+
 Describe 'New-SafetyRestorePoint' {
     It 'reports failure and restores the frequency setting' {
         Mock Enable-ComputerRestore -ModuleName Safety { }
@@ -48,5 +56,15 @@ Describe 'New-SafetyRestorePoint' {
         Mock Checkpoint-Computer -ModuleName Safety { }
         (New-SafetyRestorePoint -Description 'test').Created | Should -BeTrue
         Should -Invoke New-ItemProperty -ModuleName Safety -ParameterFilter { $Value -eq 1440 }
+    }
+    It 'reports failure when Windows throttles the restore point with a warning' {
+        Mock Enable-ComputerRestore -ModuleName Safety { }
+        Mock Get-ItemProperty -ModuleName Safety { [pscustomobject]@{ SystemRestorePointCreationFrequency = 1440 } }
+        Mock New-ItemProperty -ModuleName Safety { }
+        Mock Remove-ItemProperty -ModuleName Safety { }
+        Mock Checkpoint-Computer -ModuleName Safety { Write-Warning 'A new system restore point cannot be created because one has already been created within the past 1440 minutes' }
+        $r = New-SafetyRestorePoint -Description 'test'
+        $r.Created | Should -BeFalse
+        $r.Message | Should -Match '1440'
     }
 }

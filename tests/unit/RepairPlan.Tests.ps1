@@ -85,4 +85,18 @@ Describe 'Invoke-RepairPlan' {
         Invoke-RepairPlan -Session $s -Plan @($fixA) -Context (New-PlanCtx $s) | Out-Null
         (@($s.Results) | Where-Object Id -eq 'A.Neg').Status | Should -Be 'Failed'
     }
+    It 'resumes a fix whose last step requested the reboot' {
+        Mock Register-ResumeTask -ModuleName FixRunner { }
+        Mock Unregister-ResumeTask -ModuleName FixRunner { }
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'lastreboot'
+        $script:rebooted = $false
+        $fix = New-PlanFix 'L.Last' { @{ NeedsReboot = $true } } { @{ Passed = $script:rebooted; Detail = '' } }
+        (Invoke-RepairPlan -Session $s -Plan @($fix) -Context (New-PlanCtx $s) -LauncherPath 'X:\RepairKit-Console.ps1') | Should -Be 'PendingReboot'
+        $script:rebooted = $true
+        $resumed = Read-RepairSession -Directory $s.Directory
+        (Invoke-RepairPlan -Session $resumed -Plan @($fix) -Context (New-PlanCtx $resumed)) | Should -Be 'Completed'
+        $r = @($resumed.Results) | Where-Object Id -eq 'L.Last'
+        $r.Status | Should -Be 'Fixed'
+        $r.Message | Should -Not -Match 'Resume position invalid'
+    }
 }
