@@ -111,6 +111,29 @@ Describe 'Start-RepairKit' {
 }
 
 Describe 'Read-only media' {
+    It 'seeds the local cache from the stick cache on read-only media, with and without -CopyToLocal' {
+        $s = New-Stick 'rocache'
+        $tool = Join-Path $s 'cache\ms.defender-defs'
+        New-Item -ItemType Directory -Path $tool -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $tool 'mpam-fe.exe') -Value 'cached-bytes' -Encoding ASCII -NoNewline
+        Set-Content -LiteralPath (Join-Path $tool 'mpam-fe.exe.json') -Value '{"id":"ms.defender-defs","downloadedAt":"2026-12-17T00:00:00.0000000Z"}' -Encoding ASCII
+        $kit = Join-Path $s 'kit'
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $deny = New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'CreateFiles, CreateDirectories, WriteData, AppendData, Delete, DeleteSubdirectoriesAndFiles', 'ContainerInherit, ObjectInherit', 'None', 'Deny')
+        $acl = Get-Acl -LiteralPath $kit; $acl.AddAccessRule($deny); Set-Acl -LiteralPath $kit -AclObject $acl
+        try {
+            $local = Join-Path $TestDrive 'localcache'
+            $r = Invoke-Launcher $s @('-LocalRoot', $local, '-NoLocalAcl', '-ListFixes')
+            $r.Code | Should -Be 0
+            Get-Content -LiteralPath (Join-Path $local 'cache\ms.defender-defs\mpam-fe.exe') -Raw | Should -Be 'cached-bytes'
+            $local2 = Join-Path $TestDrive 'localcache2'
+            $r2 = Invoke-Launcher $s @('-LocalRoot', $local2, '-CopyToLocal', '-NoLocalAcl', '-ListFixes')
+            $r2.Code | Should -Be 0
+            Get-Content -LiteralPath (Join-Path $local2 'cache\ms.defender-defs\mpam-fe.exe') -Raw | Should -Be 'cached-bytes'
+        } finally {
+            $acl = Get-Acl -LiteralPath $kit; [void]$acl.RemoveAccessRule($deny); Set-Acl -LiteralPath $kit -AclObject $acl
+        }
+    }
     It 'runs from read-only media without updating, and copies to this PC with -CopyToLocal' {
         $s = New-Stick 'ro'
         Set-StickSource $s $script:r101.OutDir

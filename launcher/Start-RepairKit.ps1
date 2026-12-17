@@ -50,6 +50,7 @@ if ($Rollback) {
 $writable = Test-KitWritable -Path $layout.Kit
 $outputRoot = $layout.Output
 $cacheRoot = $layout.Cache
+$stickCache = $layout.Cache
 $runningLocal = $false
 if (-not $writable) {
     if ($CopyToLocal) {
@@ -115,6 +116,22 @@ if ($pending -and $pending.KitVersion -and -not (@(Get-InstalledKitVersions -Lay
     Write-Host "The unfinished session started with RepairKit $($pending.KitVersion), which is no longer on this stick, so it will continue with $($run.Version)." -ForegroundColor Yellow
 }
 Write-Host "Starting RepairKit $($run.Version) from $($run.Path)" -ForegroundColor Cyan
+
+if (-not $writable -or $runningLocal) {
+    # Read-only media: bring the stick's pre-filled tool cache to this PC. Tools are re-verified when used, so this adds no trust.
+    try {
+        $tcModule = Join-Path $run.Path 'engine\ToolCache.psm1'
+        if ((Test-Path -LiteralPath $stickCache -PathType Container) -and (Test-Path -LiteralPath $tcModule -PathType Leaf)) {
+            Import-Module $tcModule -Force
+            if (Get-Command Copy-KitToolCache -ErrorAction SilentlyContinue) {
+                $seeded = Copy-KitToolCache -From $stickCache -To $cacheRoot
+                if ($seeded -gt 0) { Write-Host "Copied $seeded cached tool(s) from the stick to $cacheRoot" -ForegroundColor Cyan }
+            }
+        }
+    } catch {
+        Write-Warning "Could not copy the stick's tool cache: $($_.Exception.Message)"
+    }
+}
 
 $console = Join-Path $run.Path 'RepairKit-Console.ps1'
 $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $console)
