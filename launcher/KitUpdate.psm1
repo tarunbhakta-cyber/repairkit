@@ -641,19 +641,49 @@ function New-KitFolderSecurity {
     $sec
 }
 
+function Test-KitLocalRootTrusted {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', $me)
+        return ($trusted -contains $owner)
+    } catch { return $false }
+}
+
+function Initialize-KitLocalRoot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$LocalRoot, [switch]$NoAcl)
+    if (-not (Test-KitLocalRootTrusted -Path $LocalRoot)) {
+        $aside = "$LocalRoot.untrusted-" + (Get-Date -Format 'yyyyMMddHHmmss')
+        [IO.Directory]::Move($LocalRoot, $aside)
+        Write-Host "The existing folder $LocalRoot was not created by an administrator. It was renamed to $aside and a fresh one is used." -ForegroundColor Yellow
+    }
+    New-Item -ItemType Directory -Path $LocalRoot -Force | Out-Null
+    if (-not $NoAcl) { Set-Acl -LiteralPath $LocalRoot -AclObject (New-KitFolderSecurity) }
+}
+
 function Copy-KitToLocal {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Layout, [Parameter(Mandatory)][string]$LocalRoot, [switch]$NoAcl)
     $run = Get-CurrentKitVersion -Layout $Layout
     if (-not $run) { throw 'There is no RepairKit version on the media to copy.' }
-    New-Item -ItemType Directory -Path $LocalRoot -Force | Out-Null
-    if (-not $NoAcl) { Set-Acl -LiteralPath $LocalRoot -AclObject (New-KitFolderSecurity) }
+    Initialize-KitLocalRoot -LocalRoot $LocalRoot -NoAcl:$NoAcl
     $local = Get-KitLayout -Root $LocalRoot
     foreach ($d in @($local.Kit, $local.Versions, $local.Config, $local.Output)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
     if (Test-Path -LiteralPath $local.Launcher) { Remove-Item -LiteralPath $local.Launcher -Recurse -Force }
     Copy-Item -LiteralPath $Layout.Launcher -Destination $local.Launcher -Recurse
+    # Always re-copy the running version: never trust an existing local version folder.
     $destVersion = Join-Path $local.Versions $run
-    if (-not (Test-Path -LiteralPath $destVersion)) { Copy-Item -LiteralPath (Join-Path $Layout.Versions $run) -Destination $destVersion -Recurse }
+    $tmpVersion = $destVersion + '.tmp'
+    if (Test-Path -LiteralPath $tmpVersion) { Remove-Item -LiteralPath $tmpVersion -Recurse -Force }
+    Copy-Item -LiteralPath (Join-Path $Layout.Versions $run) -Destination $tmpVersion -Recurse
+    if (Test-Path -LiteralPath $destVersion) { Remove-Item -LiteralPath $destVersion -Recurse -Force }
+    Move-Item -LiteralPath $tmpVersion -Destination $destVersion
     $localCurrent = Get-CurrentKitVersion -Layout $local
     if (-not $localCurrent -or [version]$localCurrent -lt [version]$run) { Set-CurrentKitVersion -Layout $local -Version $run }
     if (Test-Path -LiteralPath $Layout.Config) {
@@ -665,4 +695,4 @@ function Copy-KitToLocal {
     $local
 }
 
-Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion, Save-LauncherUpdate, Invoke-KitUpdate, Invoke-KitRollback, Read-KitSettings, New-KitFolderSecurity, Copy-KitToLocal
+Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion, Save-LauncherUpdate, Invoke-KitUpdate, Invoke-KitRollback, Read-KitSettings, New-KitFolderSecurity, Copy-KitToLocal, Test-KitLocalRootTrusted, Initialize-KitLocalRoot

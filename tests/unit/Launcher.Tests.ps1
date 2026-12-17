@@ -111,7 +111,7 @@ Describe 'Read-only media' {
         $acl = Get-Acl -LiteralPath $kit; $acl.AddAccessRule($deny); Set-Acl -LiteralPath $kit -AclObject $acl
         try {
             $local = Join-Path $TestDrive 'local'
-            $r = Invoke-Launcher $s @('-LocalRoot', $local, '-ListFixes')
+            $r = Invoke-Launcher $s @('-LocalRoot', $local, '-NoLocalAcl', '-ListFixes')
             $r.Code | Should -Be 0
             $r.Text | Should -Match 'read-only'
             (Get-Content -LiteralPath (Join-Path $kit 'current.txt') -Raw).Trim() | Should -Be '1.0.0'
@@ -169,10 +169,110 @@ Describe 'RepairKit.cmd starter' {
         $out | Should -Match 'Print\.Spooler'
         Test-Path -LiteralPath (Join-Path $kit 'launcher\Start-RepairKit.ps1') | Should -BeTrue
     }
+    It 'recovers launcher.old when kit\launcher exists but is empty' {
+        $s = New-Stick 'cmd4'
+        $kit = Join-Path $s 'kit'
+        Move-Item -LiteralPath (Join-Path $kit 'launcher') -Destination (Join-Path $kit 'launcher.old')
+        New-Item -ItemType Directory -Path (Join-Path $kit 'launcher') | Out-Null
+        $env:RK_TEST = '1'
+        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { Remove-Item Env:\RK_TEST }
+        $LASTEXITCODE | Should -Be 0
+        $out | Should -Match 'Print\.Spooler'
+        Test-Path -LiteralPath (Join-Path $kit 'launcher\Start-RepairKit.ps1') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $kit 'launcher\launcher') | Should -BeFalse
+    }
+    It 'reports a missing launcher instead of falling back to dev mode' {
+        $s = New-Stick 'cmd5'
+        Remove-Item -LiteralPath (Join-Path $s 'kit\launcher') -Recurse -Force
+        $env:RK_TEST = '1'
+        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { Remove-Item Env:\RK_TEST }
+        $LASTEXITCODE | Should -Be 1
+        $out | Should -Match 'launcher is missing on this stick'
+    }
     It 'has CRLF line endings' {
         $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '..\..\RepairKit.cmd'))
         $text = [Text.Encoding]::ASCII.GetString($bytes)
         ($text -split "`r`n").Count | Should -BeGreaterThan 5
         $text -match "[^`r]`n" | Should -BeFalse
+    }
+}
+
+Describe 'Start-RepairKit on read-only media: rollback and sessions' {
+    BeforeAll {
+        function Set-KitDeny { param([string]$Kit)
+            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'CreateFiles, CreateDirectories, WriteData, AppendData, Delete, DeleteSubdirectoriesAndFiles', 'ContainerInherit, ObjectInherit', 'None', 'Deny')
+            $acl = Get-Acl -LiteralPath $Kit; $acl.AddAccessRule($rule); Set-Acl -LiteralPath $Kit -AclObject $acl
+            $rule }
+        function Clear-KitDeny { param([string]$Kit, $Rule)
+            $acl = Get-Acl -LiteralPath $Kit; [void]$acl.RemoveAccessRule($Rule); Set-Acl -LiteralPath $Kit -AclObject $acl }
+    }
+    It 'refuses -Rollback on read-only media with a clear message' {
+        $s = New-Stick 'ro2'
+        $kit = Join-Path $s 'kit'
+        $rule = Set-KitDeny $kit
+        try {
+            $r = Invoke-Launcher $s @('-Rollback', '-Yes')
+            $r.Code | Should -Be 1
+            $r.Text | Should -Match 'not possible on read-only media'
+            $r.Text | Should -Not -Match 'Exception|At line|At C:'
+        } finally { Clear-KitDeny $kit $rule }
+    }
+    It 'says so and exits 1 on -Rollback when no version is installed' {
+        $s = New-Stick 'rb0'
+        Remove-Item -LiteralPath (Join-Path $s 'kit\versions') -Recurse -Force
+        $r = Invoke-Launcher $s @('-Rollback')
+        $r.Code | Should -Be 1
+        $r.Text | Should -Match 'No RepairKit version is installed'
+    }
+    It 'sees an unfinished session on the stick when the stick is read-only' {
+        $s = New-Stick 'ro3'
+        $d = Join-Path $s 'output\T-9'; New-Item -ItemType Directory -Path $d | Out-Null
+        '{"State":"PendingReboot","StartedAt":"2026-12-17T10:00:00","KitVersion":"1.0.0"}' | Set-Content -LiteralPath (Join-Path $d 'session.json') -Encoding ASCII
+        $kit = Join-Path $s 'kit'
+        $rule = Set-KitDeny $kit
+        try {
+            $r = Invoke-Launcher $s @('-LocalRoot', (Join-Path $TestDrive 'local3'), '-NoLocalAcl', '-ListFixes')
+            $r.Code | Should -Be 0
+            $r.Text | Should -Match 'unfinished session'
+            $r.Text | Should -Match 'T-9'
+        } finally { Clear-KitDeny $kit $rule }
+    }
+}
+
+Describe 'Local root trust' {
+    It 'treats a missing or normal folder as trusted and a junction as untrusted' {
+        Test-KitLocalRootTrusted -Path (Join-Path $TestDrive 'does-not-exist') | Should -BeTrue
+        $real = Join-Path $TestDrive 'trust-real'; New-Item -ItemType Directory -Path $real | Out-Null
+        Test-KitLocalRootTrusted -Path $real | Should -BeTrue
+        $junction = Join-Path $TestDrive 'trust-junction'
+        & cmd.exe /c mklink /J "$junction" "$real" | Out-Null
+        Test-Path -LiteralPath $junction | Should -BeTrue
+        Test-KitLocalRootTrusted -Path $junction | Should -BeFalse
+        & cmd.exe /c rmdir "$junction" | Out-Null
+    }
+    It 'moves an untrusted local root aside and copies the real version' {
+        $s = New-Stick 'trust1'
+        $l = Get-KitLayout -Root $s
+        $local = Join-Path $TestDrive 'planted-local'
+        $planted = Join-Path $local 'kit\versions\1.0.0'
+        New-Item -ItemType Directory -Path $planted -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $planted 'RepairKit-Console.ps1') -Value 'planted' -Encoding ASCII
+        Mock -ModuleName KitUpdate Test-KitLocalRootTrusted { $false }
+        Copy-KitToLocal -Layout $l -LocalRoot $local -NoAcl | Out-Null
+        @(Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'planted-local.untrusted-*').Count | Should -Be 1
+        $got = Get-Content -LiteralPath (Join-Path $local 'kit\versions\1.0.0\RepairKit-Console.ps1') -Raw
+        $got | Should -Not -Match 'planted'
+    }
+    It 'replaces a trusted existing local version folder with a fresh copy' {
+        $s = New-Stick 'trust2'
+        $l = Get-KitLayout -Root $s
+        $local = Join-Path $TestDrive 'fresh-local'
+        Copy-KitToLocal -Layout $l -LocalRoot $local -NoAcl | Out-Null
+        $f = Join-Path $local 'kit\versions\1.0.0\RepairKit-Console.ps1'
+        Add-Content -LiteralPath $f -Value '# tampered'
+        Copy-KitToLocal -Layout $l -LocalRoot $local -NoAcl | Out-Null
+        (Get-Content -LiteralPath $f -Raw) | Should -Not -Match 'tampered'
+        Test-Path -LiteralPath ($f -replace 'RepairKit-Console.ps1$', '') | Should -BeTrue
     }
 }

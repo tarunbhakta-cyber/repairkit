@@ -25,7 +25,15 @@ if (Test-Path -LiteralPath $keyPath -PathType Leaf) { $publicKey = Get-Content -
 $ConsoleArgs = @($ConsoleArgs | Where-Object { $null -ne $_ })
 
 if ($Rollback) {
+    if (-not (Test-KitWritable -Path $layout.Kit)) {
+        Write-Host 'Rollback is not possible on read-only media. Run it from a writable RepairKit stick or folder.' -ForegroundColor Red
+        exit 1
+    }
     $cur = Get-CurrentKitVersion -Layout $layout
+    if (-not $cur) {
+        Write-Host 'No RepairKit version is installed here, so there is nothing to roll back.' -ForegroundColor Red
+        exit 1
+    }
     if (-not ($ConsoleArgs -contains '-Yes')) {
         $a = Read-Host "Roll back RepairKit $cur to the previous version? [y/N]"
         if ($a -notmatch '^[Yy]') { Write-Host 'Rollback cancelled.'; exit 1 }
@@ -44,6 +52,7 @@ if (-not $writable) {
         $writable = $true
         $outputRoot = $layout.Output
     } else {
+        Initialize-KitLocalRoot -LocalRoot $LocalRoot -NoAcl:$NoLocalAcl
         $outputRoot = Join-Path $LocalRoot 'output'
         Write-Host 'RepairKit is running from read-only media, so it cannot update itself here. Use -CopyToLocal to copy it to this PC and update.' -ForegroundColor Yellow
     }
@@ -52,6 +61,14 @@ New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 
 $settings = Read-KitSettings -Layout $layout
 $pending = Get-PendingSessionVersion -OutputRoot $outputRoot
+if (-not $writable) {
+    # Read-only media: a session may have been started on the stick earlier, or on this PC. Use the newest.
+    $stickPending = Get-PendingSessionVersion -OutputRoot $layout.Output
+    if ($stickPending -and (-not $pending -or [string]::CompareOrdinal($stickPending.StartedAt, $pending.StartedAt) -gt 0)) {
+        $pending = $stickPending
+        $outputRoot = $layout.Output
+    }
+}
 if ($pending) {
     Write-Host "An unfinished session exists ($($pending.Directory)). Skipping the update check so it resumes with the same version." -ForegroundColor Yellow
 } elseif ($NoUpdate -or -not $writable) {
@@ -75,7 +92,7 @@ if (-not $run.Version) {
     exit 1
 }
 if ($run.Reason) { Write-Host $run.Reason -ForegroundColor Yellow }
-if ($pending -and $pending.KitVersion -and -not (Test-Path -LiteralPath (Join-Path $layout.Versions $pending.KitVersion) -PathType Container)) {
+if ($pending -and $pending.KitVersion -and -not (@(Get-InstalledKitVersions -Layout $layout) -contains $pending.KitVersion)) {
     Write-Host "The unfinished session started with RepairKit $($pending.KitVersion), which is no longer on this stick, so it will continue with $($run.Version)." -ForegroundColor Yellow
 }
 Write-Host "Starting RepairKit $($run.Version) from $($run.Path)" -ForegroundColor Cyan
