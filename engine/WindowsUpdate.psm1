@@ -175,7 +175,9 @@ function Read-WuState {
     $st = @{ attempts = @{}; titles = @{}; installed = @(); givenUp = @(); allowDisplay = $false; done = $false }
     $p = Get-WuStatePath $SessionDirectory $Name
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $st }
-    $doc = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    $doc = $null
+    try { $doc = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $st }
+    if ($null -eq $doc) { return $st }
     foreach ($k in 'attempts', 'titles') {
         $o = $doc.PSObject.Properties[$k]
         if ($o -and $o.Value) { foreach ($q in $o.Value.PSObject.Properties) { $st[$k][$q.Name] = $q.Value } }
@@ -240,7 +242,10 @@ function Invoke-WuRound {
         }
     }
     Save-WuState -SessionDirectory $SessionDirectory -Name $Name -State $state
-    if ($ok -eq 0) { throw "No update installed in this round: $($failed -join '; ')" }
+    if ($ok -eq 0) {
+        if ($failed.Count -eq 0) { throw 'No update installed in this round: Windows Update returned no result.' }
+        throw "No update installed in this round: $($failed -join '; ')"
+    }
     @{ NeedsReboot = [bool]$r.RebootRequired; Installed = $ok }
 }
 
@@ -261,7 +266,7 @@ function Test-WuComplete {
     if (@($state.installed).Count -gt 0) {
         $hist = @(Invoke-WuaWorker -Action History -TimeoutSec 600)
         foreach ($id in @($state.installed)) {
-            $ok = @($hist | Where-Object { $null -ne $_ -and [string]$_.Id -eq $id -and @(2, 3) -contains [int]$_.ResultCode })
+            $ok = @($hist | Where-Object { $null -ne $_ -and [string]$_.Id -eq $id -and [int]$_.Operation -eq 1 -and @(2, 3) -contains [int]$_.ResultCode })
             if ($ok.Count -eq 0) { $missing += (& $titleOf $id) }
         }
     }

@@ -38,6 +38,20 @@ Describe 'Session state' {
         $t.done | Should -BeTrue; $t.allowDisplay | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $d 'wu-Update.Windows.json') | Should -BeTrue
     }
+    It 'keeps non-ASCII titles intact' {
+        $d = Join-Path $TestDrive 's2'; New-Item -ItemType Directory $d | Out-Null
+        $s = Read-WuState -SessionDirectory $d -Name 'Update.Windows'
+        $s.titles['a'] = "Intel$([char]0x00AE) Driver"
+        Save-WuState -SessionDirectory $d -Name 'Update.Windows' -State $s
+        $t = Read-WuState -SessionDirectory $d -Name 'Update.Windows'
+        $t.titles['a'] | Should -Be "Intel$([char]0x00AE) Driver"
+    }
+    It 'returns defaults when the state file is not valid JSON' {
+        $d = Join-Path $TestDrive 's3'; New-Item -ItemType Directory $d | Out-Null
+        [IO.File]::WriteAllText((Join-Path $d 'wu-Update.Windows.json'), 'not json')
+        $s = Read-WuState -SessionDirectory $d -Name 'Update.Windows'
+        $s.attempts.Count | Should -Be 0; @($s.installed).Count | Should -Be 0; @($s.givenUp).Count | Should -Be 0; $s.done | Should -BeFalse
+    }
 }
 
 Describe 'Invoke-WuRound' {
@@ -70,6 +84,12 @@ Describe 'Invoke-WuRound' {
         (Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Windows').Installed | Should -Be 0
         Should -Invoke Invoke-WuaWorker -ModuleName WindowsUpdate -Times 2 -ParameterFilter { $Action -eq 'Install' }
     }
+    It 'reports an empty install result as no result, not an empty message' {
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((Rec 'a' 'A')) }
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Install' } {
+            [pscustomobject]@{ RebootRequired = $false; Results = @() } }
+        { Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Windows' } | Should -Throw '*Windows Update returned no result.*'
+    }
     It 'passes the driver filter and type through' {
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((Rec 'gpu' 'GPU' -DriverClass 'Display'), (Rec 'net' 'Net' -DriverClass 'Net')) }
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Install' } {
@@ -97,6 +117,14 @@ Describe 'Test-WuComplete' {
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'History' } { @([pscustomobject]@{ Id = 'a'; Title = 'A'; ResultCode = 4; HResult = 1; Operation = 1; Date = '' }) }
         $v = Test-WuComplete -SessionDirectory $script:d -Name 'Update.Windows'
         $v.Passed | Should -BeFalse; $v.Detail | Should -Match 'Not confirmed by update history: Cumulative A'
+    }
+    It 'does not count an uninstall history entry as an install' {
+        $s = Read-WuState -SessionDirectory $script:d -Name 'Update.Windows'; $s.installed = @('a'); $s.titles['a'] = 'A'
+        Save-WuState -SessionDirectory $script:d -Name 'Update.Windows' -State $s
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @() }
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'History' } { @([pscustomobject]@{ Id = 'a'; Title = 'A'; ResultCode = 2; HResult = 0; Operation = 2; Date = '' }) }
+        $v = Test-WuComplete -SessionDirectory $script:d -Name 'Update.Windows'
+        $v.Passed | Should -BeFalse; $v.Detail | Should -Match 'Not confirmed by update history: A'
     }
     It 'fails and lists updates still pending or given up' {
         $s = Read-WuState -SessionDirectory $script:d -Name 'Update.Windows'; $s.givenUp = @('bad'); $s.titles['bad'] = 'Bad update'
