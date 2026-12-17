@@ -36,11 +36,15 @@ Describe 'Update.Drivers' {
         Mock Invoke-WuaWorker { @((Rec 'n' 'Net' 'Net')) }
         (& $script:fix.Steps[0].When $script:ctx) | Should -BeFalse
     }
-    It 'the display step allows display drivers for the rest of the run' {
+    It 'the display step allows display drivers for the rest of the run, and all kinds once both are confirmed' {
         Mock Invoke-WuRound { @{ NeedsReboot = $false; Installed = 1 } }
         & $script:fix.Steps[0].Run $script:ctx | Out-Null
         (Read-WuState -SessionDirectory $script:d -Name 'Update.Drivers').allowDisplay | Should -BeTrue
         Should -Invoke Invoke-WuRound -ParameterFilter { $DriverFilter -eq 'Display' -and $Type -eq 'Driver' -and $Name -eq 'Update.Drivers' }
+        & $script:fix.Steps[2].Run $script:ctx | Out-Null
+        Should -Invoke Invoke-WuRound -Times 2 -ParameterFilter { $DriverFilter -eq 'Display' }
+        & $script:fix.Steps[1].Run $script:ctx | Out-Null
+        (Read-WuState -SessionDirectory $script:d -Name 'Update.Drivers').allowNonDisplay | Should -BeTrue
         & $script:fix.Steps[2].Run $script:ctx | Out-Null
         Should -Invoke Invoke-WuRound -ParameterFilter { $DriverFilter -eq 'All' }
     }
@@ -56,5 +60,33 @@ Describe 'Update.Drivers' {
     It 'has labor minutes for every step' {
         $l = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\labor-times.json') -Raw | ConvertFrom-Json
         foreach ($s in @($script:fix.Steps)) { $l.fixes.'Update.Drivers'.($s.Name) | Should -BeGreaterThan 0 }
+    }
+    It 'second pass is skipped when the tech confirmed neither kind' {
+        (& $script:fix.Steps[2].When $script:ctx) | Should -BeFalse
+    }
+    It 'second pass uses only Display when only display was confirmed' {
+        Mock Invoke-WuRound { @{ NeedsReboot = $false; Installed = 1 } }
+        & $script:fix.Steps[0].Run $script:ctx | Out-Null
+        (& $script:fix.Steps[2].When $script:ctx) | Should -BeTrue
+        & $script:fix.Steps[2].Run $script:ctx | Out-Null
+        Should -Invoke Invoke-WuRound -Times 2 -ParameterFilter { $DriverFilter -eq 'Display' }
+        Should -Invoke Invoke-WuRound -Times 0 -ParameterFilter { $DriverFilter -eq 'All' }
+    }
+    It 'does not offer display drivers in NewPC with vendor display, even when only a display driver is offered' {
+        Mock Invoke-WuaWorker { @((Rec 'g' 'GPU' 'Display')) }
+        $script:ctx.Mode = 'NewPC'; $script:ctx.VendorSuppliedDisplay = $true
+        (& $script:fix.Detect $script:ctx).Applies | Should -BeFalse
+    }
+    It 'lists every offered driver title' {
+        Mock Invoke-WuaWorker { @(1..6 | ForEach-Object { Rec "id$_" "Drv $_" 'Net' }) }
+        $r = & $script:fix.Detect $script:ctx
+        $r.Why | Should -Match '6 driver update\(s\)'
+        foreach ($n in 1..6) { $r.Why | Should -Match "Drv $n" }
+    }
+    It 'Verify says display drivers were not included when they were not allowed' {
+        Mock Test-WuComplete { @{ Passed = $true; Detail = 'ok' } }
+        $v = & $script:fix.Verify $script:ctx
+        $v.Passed | Should -BeTrue
+        $v.Detail | Should -Match 'Display drivers were not included\.'
     }
 }

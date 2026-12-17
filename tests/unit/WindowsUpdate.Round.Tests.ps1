@@ -18,6 +18,11 @@ Describe 'Select-WuUpdates' {
         @(Select-WuUpdates -Updates $u -Exclude @('gone')).Id | Should -Be @('cu')
         @(Select-WuUpdates -Updates $u -Exclude @('gone') -IncludeFeature).Id | Should -Be @('cu', 'fu', 'up')
     }
+    It 'never selects firmware, whatever the filter' {
+        $u = @((Rec 'fw' 'Bios' -DriverClass 'Firmware'), (Rec 'fw2' 'Other fw' -DriverClass 'firmware'), (Rec 'net' 'Net' -DriverClass 'Net'))
+        foreach ($flt in 'All', 'NonDisplay', 'Display') { @(Select-WuUpdates -Updates $u -DriverFilter $flt).Id | Should -Not -Contain 'fw'; @(Select-WuUpdates -Updates $u -DriverFilter $flt).Id | Should -Not -Contain 'fw2' }
+        @(Select-WuUpdates -Updates $u).Id | Should -Be @('net')
+    }
     It 'splits display drivers from the rest' {
         $u = @((Rec 'net' 'Intel - Net' -DriverClass 'Net'), (Rec 'gpu' 'NVIDIA - Display' -DriverClass 'Display'))
         @(Select-WuUpdates -Updates $u -DriverFilter NonDisplay).Id | Should -Be @('net')
@@ -31,11 +36,11 @@ Describe 'Session state' {
         $d = Join-Path $TestDrive 's1'; New-Item -ItemType Directory $d | Out-Null
         $s = Read-WuState -SessionDirectory $d -Name 'Update.Windows'
         $s.attempts.Count | Should -Be 0; @($s.installed).Count | Should -Be 0; $s.done | Should -BeFalse
-        $s.attempts['a'] = 1; $s.titles['a'] = 'A'; $s.installed = @('b'); $s.givenUp = @('c'); $s.done = $true; $s.allowDisplay = $true
+        $s.attempts['a'] = 1; $s.titles['a'] = 'A'; $s.installed = @('b'); $s.givenUp = @('c'); $s.done = $true; $s.allowDisplay = $true; $s.allowNonDisplay = $true
         Save-WuState -SessionDirectory $d -Name 'Update.Windows' -State $s
         $t = Read-WuState -SessionDirectory $d -Name 'Update.Windows'
         $t.attempts['a'] | Should -Be 1; $t.titles['a'] | Should -Be 'A'; @($t.installed) | Should -Be @('b'); @($t.givenUp) | Should -Be @('c')
-        $t.done | Should -BeTrue; $t.allowDisplay | Should -BeTrue
+        $t.done | Should -BeTrue; $t.allowDisplay | Should -BeTrue; $t.allowNonDisplay | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $d 'wu-Update.Windows.json') | Should -BeTrue
     }
     It 'keeps non-ASCII titles intact' {

@@ -157,6 +157,7 @@ function Select-WuUpdates {
         $isFeature = ($title -match 'Feature update') -or (@($u.Categories) -contains 'Upgrades')
         if ($isFeature -and -not $IncludeFeature) { continue }
         if (@($Exclude) -contains [string]$u.Id) { continue }
+        if (([string]$u.DriverClass) -ieq 'Firmware') { continue }
         $isDisplay = ([string]$u.DriverClass) -eq 'Display'
         if ($DriverFilter -eq 'NonDisplay' -and $isDisplay) { continue }
         if ($DriverFilter -eq 'Display' -and -not $isDisplay) { continue }
@@ -172,7 +173,7 @@ function Get-WuStatePath {
 function Read-WuState {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][string]$Name)
-    $st = @{ attempts = @{}; titles = @{}; installed = @(); givenUp = @(); allowDisplay = $false; done = $false }
+    $st = @{ attempts = @{}; titles = @{}; installed = @(); givenUp = @(); allowDisplay = $false; allowNonDisplay = $false; done = $false }
     $p = Get-WuStatePath $SessionDirectory $Name
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $st }
     $doc = $null
@@ -186,7 +187,7 @@ function Read-WuState {
         $o = $doc.PSObject.Properties[$k]
         if ($o -and $o.Value) { $st[$k] = @($o.Value | ForEach-Object { [string]$_ }) }
     }
-    foreach ($k in 'allowDisplay', 'done') {
+    foreach ($k in 'allowDisplay', 'allowNonDisplay', 'done') {
         $o = $doc.PSObject.Properties[$k]
         if ($o) { $st[$k] = [bool]$o.Value }
     }
@@ -199,7 +200,7 @@ function Save-WuState {
     $p = Get-WuStatePath $SessionDirectory $Name
     $doc = [ordered]@{
         attempts = $State.attempts; titles = $State.titles; installed = @($State.installed); givenUp = @($State.givenUp)
-        allowDisplay = [bool]$State.allowDisplay; done = [bool]$State.done
+        allowDisplay = [bool]$State.allowDisplay; allowNonDisplay = [bool]$State.allowNonDisplay; done = [bool]$State.done
     }
     [IO.File]::WriteAllText("$p.tmp", (ConvertTo-Json -InputObject $doc -Depth 5), (New-Object Text.UTF8Encoding $false))
     Move-Item -LiteralPath "$p.tmp" -Destination $p -Force
