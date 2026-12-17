@@ -38,6 +38,21 @@ Describe 'Release sources' {
         $r.Zip | Should -Be 'https://github.com/o/r/releases/download/v1.2.3/repairkit-1.2.3.zip'
         Should -Invoke Invoke-RestMethod -ModuleName KitUpdate -Times 1 -ParameterFilter { $Uri -eq 'https://api.github.com/repos/o/r/releases/latest' -and $TimeoutSec -eq 7 -and $Headers['User-Agent'] }
     }
+    It 'rejects a GitHub asset URL that is not https' {
+        Mock Invoke-RestMethod -ModuleName KitUpdate {
+            [pscustomobject]@{ tag_name = 'v1.2.3'; assets = @(
+                [pscustomobject]@{ name = 'manifest.json'; browser_download_url = 'https://github.com/o/r/manifest.json' },
+                [pscustomobject]@{ name = 'manifest.sig'; browser_download_url = '\\host\share\manifest.sig' },
+                [pscustomobject]@{ name = 'repairkit-1.2.3.zip'; browser_download_url = 'https://github.com/o/r/repairkit-1.2.3.zip' }) }
+        }
+        { Get-LatestRelease -Source (Get-ReleaseSource -Source 'github:o/r') } | Should -Throw '*not an https URL*'
+    }
+    It 'rejects a folder manifest whose zip name does not match the version' {
+        $d = Join-Path $TestDrive 'badzipname'; New-Item -ItemType Directory -Path $d | Out-Null
+        $m = Copy-Manifest $script:manifest; $m.zip.name = 'evil.zip'
+        $m | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $d 'manifest.json')
+        { Get-LatestRelease -Source (Get-ReleaseSource -Source $d) } | Should -Throw '*zip name*'
+    }
     It 'throws when a GitHub release lacks an asset or has a non-version tag' {
         Mock Invoke-RestMethod -ModuleName KitUpdate { [pscustomobject]@{ tag_name = 'v1.2.3'; assets = @([pscustomobject]@{ name = 'manifest.json'; browser_download_url = 'https://x/manifest.json' }) } }
         { Get-LatestRelease -Source (Get-ReleaseSource -Source 'github:o/r') } | Should -Throw '*manifest.sig*'
@@ -89,6 +104,21 @@ Describe 'Install-KitVersion' {
         $m2.files = @($m2.files) + [pscustomobject]@{ path = 'engine/Ghost.psm1'; sha256 = ('1' * 64) }
         { Install-KitVersion -Layout $l -ZipPath $script:rel.ZipPath -Manifest $m2 } | Should -Throw '*Missing file: engine/Ghost.psm1*'
     }
+    It 'rejects a zip with an entry the manifest does not list before extracting' {
+        $l = New-Layout
+        $bad = Join-Path $TestDrive 'extra.zip'; Copy-Item -LiteralPath $script:rel.ZipPath -Destination $bad
+        Add-Type -AssemblyName System.IO.Compression
+        $z = [IO.Compression.ZipFile]::Open($bad, 'Update')
+        $e = $z.CreateEntry('evil/payload.ps1'); $w = New-Object IO.StreamWriter($e.Open()); $w.Write('x'); $w.Dispose(); $z.Dispose()
+        $m = Copy-Manifest $script:manifest; $m.zip.sha256 = (Get-FileSha256 $bad)
+        { Install-KitVersion -Layout $l -ZipPath $bad -Manifest $m } | Should -Throw '*Unexpected file: evil/payload.ps1*'
+        @(Get-ChildItem -LiteralPath $l.Versions -Force).Count | Should -Be 0
+    }
+    It 'rejects a manifest with a bad version' {
+        $l = New-Layout
+        $m = Copy-Manifest $script:manifest; $m.version = '..\..\x'
+        { Install-KitVersion -Layout $l -ZipPath $script:rel.ZipPath -Manifest $m } | Should -Throw '*bad version*'
+    }
     It 'replaces a leftover folder of the same version' {
         $l = New-Layout
         $old = Join-Path $l.Versions '1.1.0'; New-Item -ItemType Directory -Path $old | Out-Null
@@ -104,6 +134,13 @@ Describe 'Child processes and the self-test' {
         $r.ExitCode | Should -Be 3
         $r.Output | Should -Match 'hi there'
         $r.TimedOut | Should -BeFalse
+    }
+    It 'does not deadlock on large stdout and stderr' {
+        $cmd = '$s = "x" * 1000; 1..200 | ForEach-Object { [Console]::Out.WriteLine($s); [Console]::Error.WriteLine($s) }; exit 0'
+        $r = Invoke-ChildProcess -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-Command', $cmd) -TimeoutSec 60
+        $r.ExitCode | Should -Be 0
+        $r.TimedOut | Should -BeFalse
+        $r.Output.Length | Should -BeGreaterThan 300000
     }
     It 'kills a child that runs too long' {
         $r = Invoke-ChildProcess -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -TimeoutSec 2

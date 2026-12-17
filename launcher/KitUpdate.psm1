@@ -333,6 +333,7 @@ function Get-LatestRelease {
         $ver = [string](Get-JsonProp $m 'version')
         $zipName = [string](Get-JsonProp (Get-JsonProp $m 'zip') 'name')
         if (-not (ConvertTo-KitVersion $ver) -or -not $zipName) { throw "The manifest in $($Source.Path) has no valid version or zip name." }
+        if ($zipName -ne "repairkit-$ver.zip") { throw "The manifest zip name '$zipName' is not repairkit-$ver.zip." }
         return [pscustomobject]@{ Version = $ver; Manifest = $mp; Signature = (Join-Path $Source.Path 'manifest.sig'); Zip = (Join-Path $Source.Path $zipName) }
     }
     Enable-Tls12
@@ -345,7 +346,9 @@ function Get-LatestRelease {
     foreach ($name in @('manifest.json', 'manifest.sig', "repairkit-$ver.zip")) {
         $asset = @(Get-JsonProp $rel 'assets') | Where-Object { [string](Get-JsonProp $_ 'name') -eq $name } | Select-Object -First 1
         if (-not $asset) { throw "Release $tag has no $name." }
-        $urls[$name] = [string](Get-JsonProp $asset 'browser_download_url')
+        $u = [string](Get-JsonProp $asset 'browser_download_url')
+        if ($u -notmatch '^https://') { throw "Release asset $name is not an https URL." }
+        $urls[$name] = $u
     }
     [pscustomobject]@{ Version = $ver; Manifest = $urls['manifest.json']; Signature = $urls['manifest.sig']; Zip = $urls["repairkit-$ver.zip"] }
 }
@@ -370,18 +373,29 @@ function Install-KitVersion {
         throw 'The download is damaged: the zip checksum does not match the signed manifest.'
     }
     $version = [string]$Manifest.version
+    if (-not (ConvertTo-KitVersion $version)) { throw "The manifest has a bad version: $version" }
     New-Item -ItemType Directory -Path $Layout.Versions -Force | Out-Null
     $final = Join-Path $Layout.Versions $version
     $tmp = [IO.Path]::GetFullPath("$final.tmp")
     foreach ($p in @($tmp, $final)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
+        $allowed = @{}
+        foreach ($mf in @($Manifest.files)) { $allowed[[string]$mf.path] = $true }
+        $zf = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+        try {
+            foreach ($entry in $zf.Entries) {
+                $en = $entry.FullName -replace '\\', '/'
+                if ($en.EndsWith('/')) { continue }
+                if (-not $allowed.ContainsKey($en)) { throw "Unexpected file: $en" }
+            }
+        } finally { $zf.Dispose() }
         [IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $tmp)
         $expected = @{}
         foreach ($f in @($Manifest.files)) { $expected[[string]$f.path] = ([string]$f.sha256).ToLowerInvariant() }
         $problems = New-Object System.Collections.Generic.List[string]
         $seen = @{}
-        foreach ($a in Get-ChildItem -LiteralPath $tmp -Recurse -File) {
+        foreach ($a in Get-ChildItem -LiteralPath $tmp -Recurse -File -Force) {
             $rel = $a.FullName.Substring($tmp.Length + 1) -replace '\\', '/'
             $seen[$rel] = $true
             if (-not $expected.ContainsKey($rel)) { $problems.Add("Unexpected file: $rel"); continue }
