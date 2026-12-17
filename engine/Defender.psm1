@@ -9,6 +9,8 @@ function Get-DefenderState {
         return [pscustomobject]@{ Available = $false; Reason = "Microsoft Defender status is not available: $($_.Exception.Message)"; SignatureAgeHours = $null; SignatureVersion = ''; QuickScanEnd = $null; FullScanEnd = $null }
     }
     $avail = [bool]$s.AMServiceEnabled -and [bool]$s.AntivirusEnabled
+    $mode = $s.PSObject.Properties['AMRunningMode']
+    if ($avail -and $null -ne $mode -and $null -ne $mode.Value -and [string]$mode.Value -ne 'Normal') { $avail = $false }
     $reason = ''
     if (-not $avail) { $reason = 'Microsoft Defender is not the active antivirus on this PC. RepairKit does not change antivirus settings.' }
     $age = $null

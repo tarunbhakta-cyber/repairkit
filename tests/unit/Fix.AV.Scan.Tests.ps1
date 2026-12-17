@@ -67,6 +67,11 @@ Describe 'AV.Scan' {
         $v = & $script:fix.Verify $script:ctx
         $v.Passed | Should -BeFalse; $v.Detail | Should -Match 'Trojan:X'
     }
+    It 'Verify fails closed when the session start is unknown' {
+        $script:ctx.Remove('SessionStartedAt')
+        Mock Get-DefenderState { S -Full (Get-Date) }
+        (& $script:fix.Verify $script:ctx).Passed | Should -BeFalse
+    }
     It 'Verify in New-PC mode accepts a quick scan' {
         $script:ctx.Mode = 'NewPC'
         Mock Get-DefenderState { S -Quick (Get-Date) }

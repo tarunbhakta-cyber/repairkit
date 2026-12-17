@@ -4,7 +4,7 @@
     Summary = 'Updated Microsoft Defender and scanned the PC for malware.'
     Area = 'Malware / drivers / printing'
     Risk = 'Low'
-    MaxMinutes = 420
+    MaxMinutes = 450
     Detect = { param($Ctx)
         $s = Get-DefenderState
         if (-not $s.Available) { return @{ Applies = $false; Why = $s.Reason } }
@@ -30,7 +30,7 @@
         $s = Get-DefenderState
         if (-not $s.Available) { return @{ Passed = $false; Detail = $s.Reason } }
         $threats = @(Get-DefenderActiveThreats)
-        $start = [datetime]::MinValue
+        $start = [datetime]::MaxValue
         if ($Ctx['SessionStartedAt']) { $start = [datetime]$Ctx['SessionStartedAt'] }
         $quick = ($null -ne $s.QuickScanEnd) -and ([datetime]$s.QuickScanEnd -ge $start)
         $full = ($null -ne $s.FullScanEnd) -and ([datetime]$s.FullScanEnd -ge $start)

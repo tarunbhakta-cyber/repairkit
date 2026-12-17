@@ -12,6 +12,15 @@ Describe 'Get-DefenderState' {
         $s = Get-DefenderState
         $s.Available | Should -BeTrue; [int]$s.SignatureAgeHours | Should -Be 30; $s.SignatureVersion | Should -Be '1.467.49.0'
     }
+    It 'treats passive mode as not the active antivirus, and a missing AMRunningMode as active' {
+        Mock Get-MpComputerStatus -ModuleName Defender { $o = New-Status; $o | Add-Member AMRunningMode 'Passive Mode'; $o }
+        $s = Get-DefenderState
+        $s.Available | Should -BeFalse; $s.Reason | Should -Match 'not the active antivirus'
+        Mock Get-MpComputerStatus -ModuleName Defender { $o = New-Status; $o | Add-Member AMRunningMode 'Normal'; $o }
+        (Get-DefenderState).Available | Should -BeTrue
+        Mock Get-MpComputerStatus -ModuleName Defender { New-Status }
+        (Get-DefenderState).Available | Should -BeTrue
+    }
     It 'reports Defender as unavailable when it is off or missing' {
         Mock Get-MpComputerStatus -ModuleName Defender { New-Status -On $false }
         (Get-DefenderState).Available | Should -BeFalse
