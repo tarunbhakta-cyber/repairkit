@@ -69,6 +69,14 @@ Describe 'Test-ToolHost' {
         Test-ToolHost -Url 'http://go.microsoft.com/f.exe' -Hosts $h | Should -BeFalse
         Test-ToolHost -Url 'not a url' -Hosts $h | Should -BeFalse
     }
+    It 'compares the normalized IDN host ordinally, so a soft hyphen cannot slip a different host through' {
+        $shy = [string][char]0x00AD
+        $h = @('go.microsoft.com', '*.download.microsoft.com')
+        # IdnHost drops the soft hyphen, so this IS the allowed host and is compared as such.
+        Test-ToolHost -Url ('https://x.download.micro' + $shy + 'soft.com/f.exe') -Hosts $h | Should -BeTrue
+        Test-ToolHost -Url ('https://x.download.micro' + $shy + 'soft.com.evil.com/f.exe') -Hosts $h | Should -BeFalse
+        Test-ToolHost -Url ('https://go.micro' + $shy + 'soft.evil.com/f.exe') -Hosts $h | Should -BeFalse
+    }
 }
 
 Describe 'Test-ToolPublisher' {

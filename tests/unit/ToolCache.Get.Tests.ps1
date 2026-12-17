@@ -70,6 +70,24 @@ Describe 'Test-ToolFresh' {
     }
 }
 
+Describe 'Test-ToolFresh signed minimum version' {
+    It 'treats a signed catalog version as a minimum' {
+        $now = [datetime]'2026-12-17T12:00:00Z'
+        $e = Get-ToolEntry -Catalog (Read-ToolCatalog -Path (New-TestCatalog -Version '5.7.0')) -Id 'ms.defender-defs'
+        Test-ToolFresh -Entry $e -Sidecar ([pscustomobject]@{ version = '5.7.0' }) -Now $now | Should -BeTrue
+        Test-ToolFresh -Entry $e -Sidecar ([pscustomobject]@{ version = '5.10.1.0 (build)' }) -Now $now | Should -BeTrue
+        Test-ToolFresh -Entry $e -Sidecar ([pscustomobject]@{ version = '5.6.9' }) -Now $now | Should -BeFalse
+        Test-ToolFresh -Entry $e -Sidecar ([pscustomobject]@{ version = 'unknown' }) -Now $now | Should -BeFalse
+        Test-ToolFresh -Entry $e -Sidecar ([pscustomobject]@{ version = $null }) -Now $now | Should -BeFalse
+    }
+    It 'keeps exact equality for pinned-hash entries' {
+        $now = [datetime]'2026-12-17T12:00:00Z'
+        $e = Get-ToolEntry -Catalog (Read-ToolCatalog -Path (New-TestCatalog -Version '1.8.2' -PinnedSha ('a' * 64))) -Id 'ms.defender-defs'
+        Test-ToolFresh -Entry $e -Sidecar ([pscustomobject]@{ version = '1.8.2' }) -Now $now | Should -BeTrue
+        Test-ToolFresh -Entry $e -Sidecar ([pscustomobject]@{ version = '1.9.0' }) -Now $now | Should -BeFalse
+    }
+}
+
 Describe 'Get-KitTool' {
     BeforeEach { $script:root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); $script:cat = New-TestCatalog }
 
@@ -127,6 +145,37 @@ Describe 'Get-KitTool' {
         $r.Available | Should -BeTrue; $r.Source | Should -Be 'cache'; $r.Reason | Should -Match 'HashMismatch'
         Get-Content -LiteralPath $f -Raw | Should -Be 'payload-old'
         @(Get-ChildItem -LiteralPath (Join-Path $script:root 'ms.defender-defs') -Directory).Count | Should -Be 0
+    }
+    It 'rejects a signed download older than the catalog minimum version' {
+        Set-ValidSignature; Set-DownloadWrites
+        Mock Get-ToolFileVersion -ModuleName ToolCache { '5.6.0.1' }
+        $cat = New-TestCatalog -Version '5.7.0'
+        $r = Get-KitTool -Id 'ms.defender-defs' -CacheRoot $script:root -CatalogPath $cat
+        $r.Available | Should -BeFalse; $r.Reason | Should -Match 'older than the required 5.7.0'
+        Test-Path -LiteralPath (Join-Path $script:root 'ms.defender-defs\mpam-fe.exe') | Should -BeFalse
+    }
+    It 'rejects a signed download whose version cannot be read when a minimum is set' {
+        Set-ValidSignature; Set-DownloadWrites
+        Mock Get-ToolFileVersion -ModuleName ToolCache { $null }
+        $r = Get-KitTool -Id 'ms.defender-defs' -CacheRoot $script:root -CatalogPath (New-TestCatalog -Version '5.7.0')
+        $r.Available | Should -BeFalse; $r.Reason | Should -Match 'could not be read'
+    }
+    It 'accepts a newer signed download and records the file version, not the catalog version' {
+        Set-ValidSignature; Set-DownloadWrites
+        Mock Get-ToolFileVersion -ModuleName ToolCache { '5.8.1.0' }
+        $r = Get-KitTool -Id 'ms.defender-defs' -CacheRoot $script:root -CatalogPath (New-TestCatalog -Version '5.7.0')
+        $r.Available | Should -BeTrue; $r.Version | Should -Be '5.8.1.0'
+        (Get-ToolSidecar -Path $r.Path).version | Should -Be '5.8.1.0'
+        (Get-KitTool -Id 'ms.defender-defs' -CacheRoot $script:root -CatalogPath (New-TestCatalog -Version '5.7.0')).Source | Should -Be 'cache'
+    }
+    It 'takes sha256, version and signer from the fresh download and leaves no stray stage files' {
+        Set-ValidSignature; Set-DownloadWrites -Content 'payload-fresh'
+        New-CachedTool -Root $script:root -At ((Get-Date).ToUniversalTime().AddHours(-30)) | Out-Null
+        $r = Get-KitTool -Id 'ms.defender-defs' -CacheRoot $script:root -CatalogPath $script:cat
+        $r.Source | Should -Be 'download'
+        $r.Sha256 | Should -Be (Get-FileHash -LiteralPath $r.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        (Get-ToolSidecar -Path $r.Path).sha256 | Should -Be $r.Sha256
+        @(Get-ChildItem -LiteralPath (Join-Path $script:root 'ms.defender-defs') -Recurse -File | Where-Object { $_.Name -like '*.seed-*' -or $_.Directory.Name -like 'download-*' }).Count | Should -Be 0
     }
     It 'reports a failed download with no cache as unavailable' {
         Mock Save-ToolDownload -ModuleName ToolCache { throw 'Download refused: HTTP 404 from x.' }

@@ -11,13 +11,13 @@ function Test-ToolHost {
     $u = $null
     if (-not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u)) { return $false }
     if ($u.Scheme -ne 'https') { return $false }
-    $h = $u.Host.ToLowerInvariant()
+    $h = $u.IdnHost.ToLowerInvariant()
     foreach ($p in @($Hosts)) {
         $pat = ([string]$p).ToLowerInvariant()
         if ($pat.StartsWith('*.')) {
             $suffix = $pat.Substring(1)
-            if ($h.EndsWith($suffix) -and $h.Length -gt $suffix.Length) { return $true }
-        } elseif ($h -eq $pat) {
+            if ($h.EndsWith($suffix, [StringComparison]::Ordinal) -and $h.Length -gt $suffix.Length) { return $true }
+        } elseif ([string]::Equals($h, $pat, [StringComparison]::Ordinal)) {
             return $true
         }
     }
@@ -174,12 +174,39 @@ function Get-ToolSidecar {
     try { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { $null }
 }
 
+function ConvertTo-ToolVersion {
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if (-not $Text) { return $null }
+    $m = [regex]::Match($Text, '^\s*(\d+(?:\.\d+){0,3})')
+    if (-not $m.Success) { return $null }
+    $t = $m.Groups[1].Value
+    if ($t -notmatch '\.') { $t = "$t.0" }
+    $v = $null
+    if ([version]::TryParse($t, [ref]$v)) { $v } else { $null }
+}
+
+function Get-ToolFileVersion {
+    param([Parameter(Mandatory)][string]$Path)
+    $vi = (Get-Item -LiteralPath $Path).VersionInfo
+    $v = [string]$vi.FileVersion
+    if (-not $v -or -not $v.Trim()) { $v = [string]$vi.ProductVersion }
+    if ($v) { $v.Trim() } else { $null }
+}
+
 function Test-ToolFresh {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Entry, [AllowNull()]$Sidecar, [datetime]$Now = (Get-Date).ToUniversalTime())
     if ($null -eq $Sidecar) { return $false }
     $want = [string](Get-TcProp $Entry 'version')
-    if ($want) { return ([string](Get-TcProp $Sidecar 'version') -eq $want) }
+    if ($want) {
+        if ([string](Get-TcProp (Get-TcProp $Entry 'verify') 'type') -eq 'authenticode') {
+            # The catalog version is a minimum for signed tools.
+            $have = ConvertTo-ToolVersion ([string](Get-TcProp $Sidecar 'version'))
+            $min = ConvertTo-ToolVersion $want
+            return ($null -ne $have -and $null -ne $min -and $have -ge $min)
+        }
+        return ([string](Get-TcProp $Sidecar 'version') -eq $want)
+    }
     $at = [datetime]::MinValue
     $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
     if (-not [datetime]::TryParse([string](Get-TcProp $Sidecar 'downloadedAt'), [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$at)) { return $false }
@@ -228,16 +255,29 @@ function Get-KitTool {
         $check = Test-ToolFile -Entry $entry -Path $tmp
         if (-not $check.Ok) { throw "The download was rejected: $($check.Reason)" }
         $version = [string](Get-TcProp $entry 'version')
-        if (-not $version -and [string]$entry.verify.type -eq 'authenticode') {
-            $pv = (Get-Item -LiteralPath $tmp).VersionInfo.ProductVersion
-            if ($pv) { $version = ([string]$pv).Trim() }
+        if ([string]$entry.verify.type -eq 'authenticode') {
+            $fileVersion = [string](Get-ToolFileVersion -Path $tmp)
+            if ($version) {
+                $min = ConvertTo-ToolVersion $version
+                $got = ConvertTo-ToolVersion $fileVersion
+                if ($null -eq $min) { throw "The download was rejected: the catalog version '$version' is not a valid version." }
+                if ($null -eq $got) { throw "The download was rejected: its version '$fileVersion' could not be read, and version $version or newer is required." }
+                if ($got -lt $min) { throw "The download was rejected: its version is $fileVersion, older than the required $version." }
+            }
+            if ($fileVersion) { $version = $fileVersion }
         }
         $sc = [ordered]@{
             id = $Id; version = $(if ($version) { $version } else { $null }); sha256 = $check.Sha256; signer = $check.Signer
             downloadedAt = (Get-Date).ToUniversalTime().ToString('o'); url = [string]$entry.url; finalUrl = $finalUrl
         }
+        [IO.File]::WriteAllText("$tmp.json", (ConvertTo-Json -InputObject $sc), [Text.Encoding]::ASCII)
         Move-Item -LiteralPath $tmp -Destination $path -Force
-        [IO.File]::WriteAllText("$path.json", (ConvertTo-Json -InputObject $sc), [Text.Encoding]::ASCII)
+        try {
+            Move-Item -LiteralPath "$tmp.json" -Destination "$path.json" -Force
+        } catch {
+            # The new file is verified, but its sidecar did not land: remove the old sidecar so it is never taken as this file's.
+            Remove-Item -LiteralPath "$path.json" -Force -ErrorAction SilentlyContinue
+        }
         $res.Available = $true; $res.Path = $path; $res.Source = 'download'; $res.Reason = ''
         $res.Version = $sc.version; $res.Signer = $check.Signer; $res.Sha256 = $check.Sha256
         return $res
@@ -249,6 +289,78 @@ function Get-KitTool {
     } finally {
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
     }
+}
+
+function Copy-KitToolForUse {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Tool,
+        [Parameter(Mandatory)][string]$Destination,
+        [string]$CatalogPath = (Join-Path $PSScriptRoot 'tool-catalog.json')
+    )
+    if (-not (Get-TcProp $Tool 'Available') -or -not (Get-TcProp $Tool 'Path')) { throw "Tool $(Get-TcProp $Tool 'Id') is not available: $(Get-TcProp $Tool 'Reason')" }
+    $entry = Get-ToolEntry -Catalog (Read-ToolCatalog -Path $CatalogPath) -Id ([string]$Tool.Id)
+    # Hash the bytes we are about to write, so a file swapped after verification is never run.
+    $bytes = [IO.File]::ReadAllBytes([string]$Tool.Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+    if ($hash -ne ([string](Get-TcProp $Tool 'Sha256')).ToLowerInvariant()) { throw "The file for $($Tool.Id) changed since it was verified." }
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $copy = Join-Path $Destination (Split-Path -Leaf ([string]$Tool.Path))
+    try {
+        [IO.File]::WriteAllBytes($copy, $bytes)
+        $check = Test-ToolFile -Entry $entry -Path $copy
+        if (-not $check.Ok) { throw "The copy of $($Tool.Id) failed verification: $($check.Reason)" }
+        if ($check.Sha256 -ne $hash) { throw "The copy of $($Tool.Id) changed since it was verified." }
+    } catch {
+        if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+    $copy
+}
+
+function Copy-KitToolCache {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To)
+    $copied = 0
+    if (-not (Test-Path -LiteralPath $From -PathType Container)) { return $copied }
+    $plain = { param($i) -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+    $when = {
+        param($sc)
+        $at = [datetime]::MinValue
+        $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+        if ($sc -and [datetime]::TryParse([string](Get-TcProp $sc 'downloadedAt'), [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$at)) { $at } else { [datetime]::MinValue }
+    }
+    foreach ($d in @(Get-ChildItem -LiteralPath $From -Directory -ErrorAction SilentlyContinue)) {
+        if (-not (& $plain $d) -or $d.Name -notmatch '^[a-z0-9]+(\.[a-z0-9-]+)+$') { continue }
+        foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue)) {
+            if ($f.Extension -eq '.json' -or -not (& $plain $f)) { continue }
+            try {
+                $destDir = Join-Path $To $d.Name
+                $dest = Join-Path $destDir $f.Name
+                $srcSide = "$($f.FullName).json"
+                $srcSideOk = (Test-Path -LiteralPath $srcSide -PathType Leaf) -and (& $plain (Get-Item -LiteralPath $srcSide -Force))
+                $need = -not (Test-Path -LiteralPath $dest -PathType Leaf)
+                if (-not $need) {
+                    $stickAt = & $when $(if ($srcSideOk) { Get-ToolSidecar -Path $f.FullName })
+                    $localAt = & $when (Get-ToolSidecar -Path $dest)
+                    $need = ($localAt -lt $stickAt)
+                }
+                if (-not $need) { continue }
+                New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+                $tag = '.seed-' + [guid]::NewGuid().ToString('N')
+                Copy-Item -LiteralPath $f.FullName -Destination "$dest$tag" -Force
+                if ($srcSideOk) { Copy-Item -LiteralPath $srcSide -Destination "$dest.json$tag" -Force }
+                Move-Item -LiteralPath "$dest$tag" -Destination $dest -Force
+                if ($srcSideOk) { Move-Item -LiteralPath "$dest.json$tag" -Destination "$dest.json" -Force }
+                elseif (Test-Path -LiteralPath "$dest.json") { Remove-Item -LiteralPath "$dest.json" -Force }
+                $copied++
+            } catch {
+                Write-Warning "Could not copy cached tool $($d.Name)\$($f.Name): $($_.Exception.Message)"
+            }
+        }
+    }
+    $copied
 }
 
 function Update-KitToolCache {
@@ -306,4 +418,4 @@ function Import-KitToolModule {
     Import-Module $psd1 -Force -Global -PassThru
 }
 
-Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher, Send-ToolHttpRequest, Save-ToolDownload, Test-ToolFile, Get-ToolSidecar, Test-ToolFresh, Get-KitTool, Update-KitToolCache, Import-KitToolModule
+Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher, Send-ToolHttpRequest, Save-ToolDownload, Test-ToolFile, Get-ToolSidecar, Test-ToolFresh, Get-KitTool, Update-KitToolCache, Import-KitToolModule, Copy-KitToolForUse, Copy-KitToolCache

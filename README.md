@@ -133,7 +133,7 @@ output\              session folders
 
 ### Tool cache
 
-RepairKit downloads outside tools (Defender definitions and the LSUClient module for Lenovo updates now; Dell, HP and winget parts as their fixes arrive) into `cache\` on the stick. A tool is used only if it is signed by its maker (or matches a pinned hash) and came only from that maker's servers. Run `RepairKit.cmd -RefreshCache` while online to fill the cache for offline jobs. Offline, cached tools are used if they still verify; otherwise the fix says the tool is not available offline.
+RepairKit downloads outside tools (Defender definitions and the LSUClient module for Lenovo updates now; Dell, HP and winget parts as their fixes arrive) into `cache\` on the stick. A tool is used only if it is signed by its maker (or matches a pinned hash) and came only from that maker's servers. Run `RepairKit.cmd -RefreshCache` while online to fill the cache for offline jobs. Offline, cached tools are used if they still verify; otherwise the fix says the tool is not available offline. Fixes run tools from a verified copy in the session folder.
 
 ### Publishing (publisher's PC only)
 
