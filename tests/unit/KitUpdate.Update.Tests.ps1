@@ -29,7 +29,7 @@ Describe 'Invoke-KitUpdate' {
         $r.Version | Should -Be '1.0.0'
         $r.Reason | Should -Match 'Installed RepairKit 1.0.0'
         Get-CurrentKitVersion -Layout $l | Should -Be '1.0.0'
-        Test-Path -LiteralPath (Join-Path $l.Launcher 'KitUpdate.psm1') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $l.Launcher 'Start-RepairKit.ps1') | Should -BeTrue
         Test-Path -LiteralPath $l.LauncherNew | Should -BeFalse
         Test-Path -LiteralPath $l.Staging | Should -BeFalse
     }

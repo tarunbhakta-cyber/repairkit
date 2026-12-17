@@ -615,4 +615,54 @@ function Invoke-KitRollback {
     [pscustomobject]@{ RolledBack = $true; From = $cur; To = $prev; Reason = "Rolled back RepairKit $cur -> $prev. Version $cur will not be installed again; the next newer release will be." }
 }
 
-Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion, Save-LauncherUpdate, Invoke-KitUpdate, Invoke-KitRollback
+function Read-KitSettings {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Layout)
+    $source = $null
+    $p = Join-Path $Layout.Config 'settings.json'
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        try {
+            $s = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+            $v = [string](Get-JsonProp $s 'updateSource')
+            if ($v) { $source = $v }
+        } catch { $source = $null }
+    }
+    [pscustomobject]@{ UpdateSource = $source }
+}
+
+function New-KitFolderSecurity {
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) {
+        $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+        $sec.AddAccessRule($rule)
+    }
+    $sec
+}
+
+function Copy-KitToLocal {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Layout, [Parameter(Mandatory)][string]$LocalRoot, [switch]$NoAcl)
+    $run = Get-CurrentKitVersion -Layout $Layout
+    if (-not $run) { throw 'There is no RepairKit version on the media to copy.' }
+    New-Item -ItemType Directory -Path $LocalRoot -Force | Out-Null
+    if (-not $NoAcl) { Set-Acl -LiteralPath $LocalRoot -AclObject (New-KitFolderSecurity) }
+    $local = Get-KitLayout -Root $LocalRoot
+    foreach ($d in @($local.Kit, $local.Versions, $local.Config, $local.Output)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    if (Test-Path -LiteralPath $local.Launcher) { Remove-Item -LiteralPath $local.Launcher -Recurse -Force }
+    Copy-Item -LiteralPath $Layout.Launcher -Destination $local.Launcher -Recurse
+    $destVersion = Join-Path $local.Versions $run
+    if (-not (Test-Path -LiteralPath $destVersion)) { Copy-Item -LiteralPath (Join-Path $Layout.Versions $run) -Destination $destVersion -Recurse }
+    $localCurrent = Get-CurrentKitVersion -Layout $local
+    if (-not $localCurrent -or [version]$localCurrent -lt [version]$run) { Set-CurrentKitVersion -Layout $local -Version $run }
+    if (Test-Path -LiteralPath $Layout.Config) {
+        foreach ($f in Get-ChildItem -LiteralPath $Layout.Config -File) {
+            $dest = Join-Path $local.Config $f.Name
+            if (-not (Test-Path -LiteralPath $dest)) { Copy-Item -LiteralPath $f.FullName -Destination $dest }
+        }
+    }
+    $local
+}
+
+Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion, Save-LauncherUpdate, Invoke-KitUpdate, Invoke-KitRollback, Read-KitSettings, New-KitFolderSecurity, Copy-KitToLocal

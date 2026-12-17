@@ -1,0 +1,91 @@
+<#
+.SYNOPSIS
+    RepairKit launcher. Checks for a signed update at startup, then starts the right version's console.
+    Started by RepairKit.cmd. Options it does not know are passed to the console.
+#>
+[CmdletBinding()]
+param(
+    [string]$Root,
+    [switch]$NoUpdate,
+    [switch]$Rollback,
+    [switch]$CopyToLocal,
+    [string]$LocalRoot = (Join-Path $env:ProgramData 'RepairKit'),
+    [switch]$NoLocalAcl,
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$ConsoleArgs = @()
+)
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $PSCommandPath
+Import-Module (Join-Path $here 'KitUpdate.psm1') -Force
+if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $here) }
+$layout = Get-KitLayout -Root $Root
+$launcherVersion = (Get-Content -LiteralPath (Join-Path $here 'launcher-version.txt') -Raw).Trim()
+$keyPath = Join-Path $here 'release-key.xml'
+$publicKey = $null
+if (Test-Path -LiteralPath $keyPath -PathType Leaf) { $publicKey = Get-Content -LiteralPath $keyPath -Raw }
+$ConsoleArgs = @($ConsoleArgs | Where-Object { $null -ne $_ })
+
+if ($Rollback) {
+    $cur = Get-CurrentKitVersion -Layout $layout
+    if (-not ($ConsoleArgs -contains '-Yes')) {
+        $a = Read-Host "Roll back RepairKit $cur to the previous version? [y/N]"
+        if ($a -notmatch '^[Yy]') { Write-Host 'Rollback cancelled.'; exit 1 }
+    }
+    $r = Invoke-KitRollback -Layout $layout
+    Write-Host $r.Reason
+    if ($r.RolledBack) { exit 0 } else { exit 1 }
+}
+
+$writable = Test-KitWritable -Path $layout.Kit
+$outputRoot = $layout.Output
+if (-not $writable) {
+    if ($CopyToLocal) {
+        Write-Host "RepairKit is on read-only media. Copying it to $LocalRoot ..." -ForegroundColor Cyan
+        $layout = Copy-KitToLocal -Layout $layout -LocalRoot $LocalRoot -NoAcl:$NoLocalAcl
+        $writable = $true
+        $outputRoot = $layout.Output
+    } else {
+        $outputRoot = Join-Path $LocalRoot 'output'
+        Write-Host 'RepairKit is running from read-only media, so it cannot update itself here. Use -CopyToLocal to copy it to this PC and update.' -ForegroundColor Yellow
+    }
+}
+New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
+
+$settings = Read-KitSettings -Layout $layout
+$pending = Get-PendingSessionVersion -OutputRoot $outputRoot
+if ($pending) {
+    Write-Host "An unfinished session exists ($($pending.Directory)). Skipping the update check so it resumes with the same version." -ForegroundColor Yellow
+} elseif ($NoUpdate -or -not $writable) {
+    # No update check.
+} elseif (-not $publicKey) {
+    Write-Host 'Updates are off: this launcher has no release key.' -ForegroundColor Yellow
+} elseif (-not $settings.UpdateSource) {
+    Write-Host 'Updates are off: no update source in config\settings.json.' -ForegroundColor Yellow
+} else {
+    Write-Host 'Checking for a RepairKit update...' -ForegroundColor Cyan
+    $u = Invoke-KitUpdate -Layout $layout -Source $settings.UpdateSource -PublicKeyXml $publicKey -LauncherVersion $launcherVersion
+    $color = 'Gray'
+    if ($u.Updated) { $color = 'Green' }
+    Write-Host $u.Reason -ForegroundColor $color
+    if ($u.LauncherStaged) { Write-Host 'A launcher update is ready. It takes effect the next time RepairKit starts.' -ForegroundColor Yellow }
+}
+
+$run = Resolve-RunVersion -Layout $layout -OutputRoot $outputRoot
+if (-not $run.Version) {
+    Write-Host 'No RepairKit version is installed here. Create the stick with launcher\New-RepairKitStick.ps1.' -ForegroundColor Red
+    exit 1
+}
+if ($run.Reason) { Write-Host $run.Reason -ForegroundColor Yellow }
+if ($pending -and $pending.KitVersion -and -not (Test-Path -LiteralPath (Join-Path $layout.Versions $pending.KitVersion) -PathType Container)) {
+    Write-Host "The unfinished session started with RepairKit $($pending.KitVersion), which is no longer on this stick, so it will continue with $($run.Version)." -ForegroundColor Yellow
+}
+Write-Host "Starting RepairKit $($run.Version) from $($run.Path)" -ForegroundColor Cyan
+
+$console = Join-Path $run.Path 'RepairKit-Console.ps1'
+$childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $console)
+if (-not ($ConsoleArgs -contains '-OutputRoot')) { $childArgs += @('-OutputRoot', $outputRoot) }
+$labor = Join-Path $layout.Config 'labor-times.json'
+if ((Test-Path -LiteralPath $labor) -and -not ($ConsoleArgs -contains '-LaborTimesPath')) { $childArgs += @('-LaborTimesPath', $labor) }
+$childArgs += $ConsoleArgs
+# Interactive hand-off: the console is the program the tech is using, so it has no timeout.
+& (Join-Path $PSHOME 'powershell.exe') @childArgs
+exit $LASTEXITCODE
