@@ -14,6 +14,7 @@ Describe 'Add-ToolCatalogEntry' {
         $e.verify.type | Should -Be 'sha256'
         $e.verify.sha256 | Should -Be ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes('module-bytes'))).Replace('-', '').ToLowerInvariant())
         $e.version | Should -Be '1.8.2'
+        [IO.File]::ReadAllText($cat).Contains("`r") | Should -BeFalse
     }
     It 'replaces an existing entry with the same id' {
         Mock Save-ToolDownload { Set-Content -LiteralPath $OutFile -Value 'v1' -Encoding ASCII -NoNewline; 'https://www.example.com/f' }

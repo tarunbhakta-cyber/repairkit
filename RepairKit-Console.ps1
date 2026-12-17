@@ -60,8 +60,14 @@ if ($RefreshCache) {
     $offline = $true
     if (-not ($OfflineForTest -and $env:RK_TEST -eq '1')) { $offline = -not (Test-Internet) }
     if ($offline) { Write-Host 'No internet: checking the cached tools only.' -ForegroundColor Yellow }
-    New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
-    $results = @(Update-KitToolCache -CacheRoot $CacheRoot -CatalogPath $toolCatalog -Offline:$offline)
+    try {
+        New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
+        $results = @(Update-KitToolCache -CacheRoot $CacheRoot -CatalogPath $toolCatalog -Offline:$offline)
+    } catch {
+        Write-Host "Could not refresh the tool cache at ${CacheRoot}: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host 'If the cache is in an administrator-only folder, run RepairKit.cmd from an administrator prompt and try again.' -ForegroundColor Yellow
+        exit 1
+    }
     $results | ForEach-Object {
         $status = 'Not available'
         if ($_.Available) { $status = 'Ready' }

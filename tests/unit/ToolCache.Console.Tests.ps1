@@ -34,4 +34,18 @@ exit `$LASTEXITCODE
         $out | Should -Match 'Not available'
         $out | Should -Match 'not available offline'
     }
+    It 'prints a plain message and exits 1 when the cache folder cannot be used' {
+        $blocker = 'C:\bad|name'
+        $probe = Join-Path $TestDrive 'probe2.ps1'
+        Set-Content -LiteralPath $probe -Encoding ASCII -Value @"
+`$console = '$((Join-Path $script:root 'RepairKit-Console.ps1'))'
+`$env:RK_TEST = '1'
+& `$console -RefreshCache -CacheRoot '$blocker' -OfflineForTest
+exit `$LASTEXITCODE
+"@
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $probe 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 1
+        $out | Should -Match 'Could not refresh the tool cache'
+        $out | Should -Match 'administrator'
+    }
 }

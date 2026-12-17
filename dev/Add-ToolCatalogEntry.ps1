@@ -44,7 +44,9 @@ try {
     $tools = @(@($doc.tools) | Where-Object { [string]$_.id -ne $Id }) + @([pscustomobject]$entry)
     $out = [ordered]@{ schema = 1; tools = @($tools | Sort-Object { [string]$_.id }) }
     $tmp = "$CatalogPath.tmp"
-    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $out -Depth 6), [Text.Encoding]::ASCII)
+    # PS 5.1 ConvertTo-Json emits CRLF; the repo is LF.
+    $json = (ConvertTo-Json -InputObject $out -Depth 6).Replace("`r`n", "`n")
+    [IO.File]::WriteAllText($tmp, $json, [Text.Encoding]::ASCII)
     try { Read-ToolCatalog -Path $tmp | Out-Null } catch { Remove-Item -LiteralPath $tmp -Force; throw }
     Move-Item -LiteralPath $tmp -Destination $CatalogPath -Force
     Write-Host "Catalog updated: $CatalogPath" -ForegroundColor Green
