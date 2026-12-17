@@ -1,0 +1,10 @@
+# Reviewed allowlist: known FAKE sample lines used by the checker tests and plan docs.
+# One entry per line; a finding is suppressed only when the whole (trimmed) line equals an entry.
+# List only fake sample data here. Never list real keys, tokens or addresses.
+& git -C $r commit -q -m 'add a' -m 'contact x.y@hotmail.com' -m 'Co-Authored-By: Bot <noreply@anthropic.com>' 2>&1 | Out-Null
+& git -C $r tag -a v9 -m '-----BEGIN RSA PRIVATE KEY-----' 2>&1 | Out-Null
+'RSA private key (XML)' = '<RSAKeyValue>.*<D>'
+Set-Content -LiteralPath (Join-Path $r 'key.xml') -Value '<RSAKeyValue><Modulus>x</Modulus><D>y</D></RSAKeyValue>' -Encoding ASCII
+$r = New-TempRepo 'email' -Email 'someone.private@gmail.com'
+Set-Content -LiteralPath (Join-Path $r 'notes.txt') -Value "Co-Authored-By: Bot <noreply@anthropic.com>`ncontact: a.person@hotmail.com" -Encoding ASCII
+$r = New-TempRepo 'exit' -Email 'x.y@gmail.com'

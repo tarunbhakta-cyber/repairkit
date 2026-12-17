@@ -57,6 +57,71 @@ Describe 'Test-PublicReady' {
     }
 }
 
+Describe 'Test-PublicReady allowlist' {
+    BeforeAll {
+        # Built from fragments so this file never contains a flaggable line itself.
+        $script:pemLine = '-----BEGIN RSA ' + 'PRIVATE KEY-----'
+        $script:fakeMail = 'x.y@' + 'hotmail.com'
+        function Add-Allow {
+            param([string]$Repo, [string[]]$Lines)
+            New-Item -ItemType Directory -Path (Join-Path $Repo 'dev') -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $Repo 'dev\public-ready-allow.txt'), (($Lines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+        }
+        function Save-Lines {
+            param([string]$Repo, [string]$File, [string[]]$Lines)
+            [IO.File]::WriteAllText((Join-Path $Repo $File), (($Lines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+            & git -C $Repo add -A; & git -C $Repo commit -q -m "add $File" 2>&1 | Out-Null
+        }
+    }
+    It 'does not report an allowlisted fake line, even with different indentation' {
+        $r = New-TempRepo 'allow1'
+        Add-Allow $r @('# fake samples', '', "contact: $($script:fakeMail)")
+        Save-Lines $r 'notes.txt' @("      contact: $($script:fakeMail)  ")
+        @(& $script:ready -RepoRoot $r -PassThru).Count | Should -Be 0
+    }
+    It 'still reports the same email on a different line' {
+        $r = New-TempRepo 'allow2'
+        Add-Allow $r @("contact: $($script:fakeMail)")
+        Save-Lines $r 'notes.txt' @("contact: $($script:fakeMail)", "mail me at $($script:fakeMail)")
+        $f = @(& $script:ready -RepoRoot $r -PassThru)
+        $f.Count | Should -Be 1
+        $f[0].What | Should -Match 'Email address in content'
+    }
+    It 'still reports a bare PEM header line that is not allowlisted' {
+        $r = New-TempRepo 'allow3'
+        Add-Allow $r @("echo '$($script:pemLine)'")
+        Save-Lines $r 'real.txt' @($script:pemLine, 'abc')
+        $f = @(& $script:ready -RepoRoot $r -PassThru)
+        @($f | Where-Object { $_.What -match 'private key' }).Count | Should -Be 1
+    }
+    It 'does not allowlist a line by substring' {
+        $r = New-TempRepo 'allow4'
+        Add-Allow $r @($script:pemLine)
+        Save-Lines $r 'real.txt' @("x $($script:pemLine) x")
+        @(& $script:ready -RepoRoot $r -PassThru | Where-Object { $_.What -match 'private key' }).Count | Should -Be 1
+    }
+    It 'never allowlists commit metadata' {
+        $r = New-TempRepo 'allow5' -Email ('x.y@' + 'gmail.com')
+        Add-Allow $r @(('x.y@' + 'gmail.com'))
+        $f = @(& $script:ready -RepoRoot $r -PassThru)
+        @($f | Where-Object { $_.Where -eq 'commit metadata' }).Count | Should -Be 1
+    }
+    It 'does not report the allowlist file own content' {
+        $r = New-TempRepo 'allow6'
+        Add-Allow $r @('# comment', $script:pemLine, "contact: $($script:fakeMail)")
+        & git -C $r add -A; & git -C $r commit -q -m 'allow' 2>&1 | Out-Null
+        @(& $script:ready -RepoRoot $r -PassThru).Count | Should -Be 0
+    }
+    It 'runs with -File and no arguments from the repo root' {
+        Push-Location (Join-Path $PSScriptRoot '..\..')
+        try {
+            $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:ready 2>&1 | Out-String
+            $out | Should -Not -Match 'empty string'
+            $LASTEXITCODE | Should -BeIn @(0, 1)
+        } finally { Pop-Location }
+    }
+}
+
 Describe 'Test-PublishPreconditions' {
     It 'reports a dirty tree and a missing upstream' {
         $r = New-TempRepo 'pre1'

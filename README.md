@@ -138,5 +138,5 @@ RepairKit downloads outside tools (Defender definitions and the LSUClient module
 ### Publishing (publisher's PC only)
 
 1. Once: `dev\New-SigningKey.ps1 -BackupPath <offline place>\repairkit-signing.backup`, then commit `launcher\release-key.xml`. Keep the backup and its passphrase offline; `-Restore` re-imports them on a new PC.
-2. Once before the repository goes public: `dev\Test-PublicReady.ps1` must pass.
+2. Once before the repository goes public: `dev\Test-PublicReady.ps1` must pass. It also reads `dev\public-ready-allow.txt`; list only fake sample lines there, each reviewed (whole-line matches only).
 3. Each release: bump `VERSION`, commit, push, then `dev\Publish-Release.ps1 -Owner <owner> -Repo <repo>`.

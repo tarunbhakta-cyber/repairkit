@@ -4,12 +4,13 @@
     email addresses in tracked files, history or commit metadata. Exit code 1 when anything is found.
 #>
 [CmdletBinding()]
-param([string]$RepoRoot = (Split-Path -Parent $PSScriptRoot), [switch]$PassThru)
+param([string]$RepoRoot, [switch]$PassThru)
 $ErrorActionPreference = 'Stop'
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot '..\engine\Common.psm1') -Force
 
 $findings = New-Object System.Collections.Generic.List[object]
-function Add-Finding { param([string]$Where, [string]$What) $findings.Add([pscustomobject]@{ Where = $Where; What = $What }) }
+function Add-Finding { param([string]$Where, [string]$What, [string]$Line = '') $findings.Add([pscustomobject]@{ Where = $Where; What = $What; Line = $Line }) }
 function Invoke-Git { param([string[]]$Arguments)
     $r = Invoke-Tool -FilePath 'git' -ArgumentList (@('-C', $RepoRoot) + $Arguments) -TimeoutSec 300
     if ($r.ExitCode -ne 0) { throw "git $($Arguments -join ' ') failed: $($r.Output)" }
@@ -31,14 +32,29 @@ function Test-BadPath {
         $Path -match 'PC Service Report'
 }
 
-# Applies the content and email rules to one line of text.
+# Reviewed allowlist of known fake sample lines (whole-line match, never a substring or pattern).
+# Applies to content lines only; commit author/committer emails are never allowlisted.
+$allowLines = New-Object System.Collections.Hashtable
+$allowFile = Join-Path $RepoRoot 'dev\public-ready-allow.txt'
+if (Test-Path -LiteralPath $allowFile -PathType Leaf) {
+    foreach ($a in (Get-Content -LiteralPath $allowFile)) {
+        $t = $a.Trim()
+        if ($t -and -not $t.StartsWith('#')) { $allowLines[$t] = $true }
+    }
+}
+
+# Applies the content and email rules to one line of text. -Diff strips one leading diff marker
+# before the allowlist comparison.
 function Test-TextLine {
-    param([string]$Where, [string]$Line)
+    param([string]$Where, [string]$Line, [switch]$Diff)
+    $cmp = $Line
+    if ($Diff -and $cmp.Length -gt 0 -and '+- '.Contains($cmp.Substring(0, 1))) { $cmp = $cmp.Substring(1) }
+    if ($allowLines.ContainsKey($cmp.Trim())) { return }
     foreach ($k in $contentPatterns.Keys) {
-        if ($Line -match $contentPatterns[$k]) { Add-Finding $Where "$k found." }
+        if ($Line -match $contentPatterns[$k]) { Add-Finding $Where "$k found." $Line }
     }
     foreach ($m in [regex]::Matches($Line, $emailPattern)) {
-        if ($m.Value -notmatch $allowedEmail) { Add-Finding $Where "Email address in content: $($m.Value)" }
+        if ($m.Value -notmatch $allowedEmail) { Add-Finding $Where "Email address in content: $($m.Value)" $Line }
     }
 }
 
@@ -62,7 +78,7 @@ foreach ($line in Invoke-Git @('log', '--all', '-p', '-m', '--text', '--no-color
     if ($line -match '^commit ([0-9a-f]{40})$') { $commit = $Matches[1].Substring(0, 7); continue }
     if (-not $line.StartsWith('+')) { continue }
     if ($line.StartsWith('+++ a/') -or $line.StartsWith('+++ b/') -or $line.StartsWith('+++ /dev/null')) { continue }
-    Test-TextLine "commit $commit" $line
+    Test-TextLine "commit $commit" $line -Diff
 }
 
 # 2b. Every commit message body.
