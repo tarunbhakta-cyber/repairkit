@@ -2,7 +2,7 @@ Set-StrictMode -Version 2.0
 
 function New-RepairSession {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$OutputRoot, [string]$Ticket, [string]$KitVersion, [string]$LaborTimesPath)
+    param([Parameter(Mandatory)][string]$OutputRoot, [string]$Ticket, [string]$KitVersion, [string]$LaborTimesPath, [string]$CacheRoot)
     $safeTicket = 'NoTicket'
     if ($Ticket) { $safeTicket = ($Ticket -replace '[^\w\-]', '_') }
     $dir = Join-Path $OutputRoot ("{0}-{1}" -f $safeTicket, (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -17,6 +17,7 @@ function New-RepairSession {
         Directory = $dir
         OutputRoot = $OutputRoot
         LaborTimesPath = $LaborTimesPath
+        CacheRoot = $CacheRoot
         Computer = $env:COMPUTERNAME
         ComputerModel = $model
         StartedAt = (Get-Date).ToString('o')
@@ -91,7 +92,7 @@ function Register-ResumeTask {
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)][string]$LauncherPath)
     $argument = "-NoProfile -ExecutionPolicy Bypass -File `"$LauncherPath`" -Resume `"$($Session.Directory)`""
     # The launcher chooses these paths, so the resumed console must get the same ones.
-    foreach ($pair in @(@('OutputRoot', '-OutputRoot'), @('LaborTimesPath', '-LaborTimesPath'))) {
+    foreach ($pair in @(@('OutputRoot', '-OutputRoot'), @('LaborTimesPath', '-LaborTimesPath'), @('CacheRoot', '-CacheRoot'))) {
         $prop = $Session.PSObject.Properties[$pair[0]]
         if ($prop -and $prop.Value) {
             $v = [string]$prop.Value

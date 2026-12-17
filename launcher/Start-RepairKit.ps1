@@ -49,6 +49,7 @@ if ($Rollback) {
 
 $writable = Test-KitWritable -Path $layout.Kit
 $outputRoot = $layout.Output
+$cacheRoot = $layout.Cache
 $runningLocal = $false
 if (-not $writable) {
     if ($CopyToLocal) {
@@ -57,15 +58,20 @@ if (-not $writable) {
         $writable = $true
         $runningLocal = $true
         $outputRoot = $layout.Output
+        $cacheRoot = $layout.Cache
     } else {
         Initialize-KitLocalRoot -LocalRoot $LocalRoot -NoAcl:$NoLocalAcl
         $outputRoot = Join-Path $LocalRoot 'output'
+        $cacheRoot = Join-Path $LocalRoot 'cache'
         Write-Host 'RepairKit is running from read-only media, so it cannot update itself here. Use -CopyToLocal to copy it to this PC and update.' -ForegroundColor Yellow
     }
 }
 $ci = [array]::IndexOf($ConsoleArgs, '-OutputRoot')
 if ($ci -ge 0 -and ($ci + 1) -lt $ConsoleArgs.Count) { $outputRoot = $ConsoleArgs[$ci + 1] }
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
+$ki = [array]::IndexOf($ConsoleArgs, '-CacheRoot')
+if ($ki -ge 0 -and ($ki + 1) -lt $ConsoleArgs.Count) { $cacheRoot = $ConsoleArgs[$ki + 1] }
+New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
 
 $settings = Read-KitSettings -Layout $layout
 $pending = Get-PendingSessionVersion -OutputRoot $outputRoot
@@ -115,6 +121,7 @@ $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $console)
 if (-not ($ConsoleArgs -contains '-OutputRoot')) { $childArgs += @('-OutputRoot', $outputRoot) }
 $labor = Join-Path $layout.Config 'labor-times.json'
 if ((Test-Path -LiteralPath $labor) -and -not ($ConsoleArgs -contains '-LaborTimesPath')) { $childArgs += @('-LaborTimesPath', $labor) }
+if (-not ($ConsoleArgs -contains '-CacheRoot')) { $childArgs += @('-CacheRoot', $cacheRoot) }
 $childArgs += $ConsoleArgs
 # Interactive hand-off: the console is the program the tech is using, so it has no timeout.
 & (Join-Path $PSHOME 'powershell.exe') @childArgs

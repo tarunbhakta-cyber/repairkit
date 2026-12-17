@@ -131,6 +131,10 @@ output\              session folders
 - **Offline source:** any folder made by `dev\Build-Release.ps1` (a share or a master stick) works as `updateSource` in `config\settings.json`.
 - **Stick safety:** a writable FAT stick has no file permissions, so recreate a stick that was used on an infected PC with `launcher\New-RepairKitStick.ps1`; the signed-release checks protect downloads, not files already on the stick.
 
+### Tool cache
+
+RepairKit downloads outside tools (Defender definitions and the LSUClient module for Lenovo updates now; Dell, HP and winget parts as their fixes arrive) into `cache\` on the stick. A tool is used only if it is signed by its maker (or matches a pinned hash) and came only from that maker's servers. Run `RepairKit.cmd -RefreshCache` while online to fill the cache for offline jobs. Offline, cached tools are used if they still verify; otherwise the fix says the tool is not available offline.
+
 ### Publishing (publisher's PC only)
 
 1. Once: `dev\New-SigningKey.ps1 -BackupPath <offline place>\repairkit-signing.backup`, then commit `launcher\release-key.xml`. Keep the backup and its passphrase offline; `-Restore` re-imports them on a new PC.

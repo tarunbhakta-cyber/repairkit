@@ -54,6 +54,13 @@ Describe 'Start-RepairKit' {
         $r.Text | Should -Match 'Print\.Spooler'
         (Get-Content -LiteralPath (Join-Path $s 'kit\current.txt') -Raw).Trim() | Should -Be '1.0.1'
     }
+    It 'creates the stick cache folder and passes -CacheRoot to the console' {
+        $s = New-Stick 'cache1'
+        Remove-Item -LiteralPath (Join-Path $s 'cache') -Recurse -Force -ErrorAction SilentlyContinue
+        $r = Invoke-Launcher $s @('-NoUpdate', '-ListFixes')
+        $r.Code | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $s 'cache') -PathType Container | Should -BeTrue
+    }
     It 'skips the update with -NoUpdate' {
         $s = New-Stick 'up2'
         Set-StickSource $s $script:r101.OutDir

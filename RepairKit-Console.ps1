@@ -17,7 +17,10 @@ param(
     [string]$FixesPath,
     [string]$OutputRoot,
     [string]$ReportFolder,
-    [string]$LaborTimesPath
+    [string]$LaborTimesPath,
+    [string]$CacheRoot,
+    [switch]$RefreshCache,
+    [switch]$OfflineForTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,7 +28,7 @@ $here = Split-Path -Parent $PSCommandPath
 $kitVersion = $null
 $versionFile = Join-Path $here 'VERSION'
 if (Test-Path -LiteralPath $versionFile) { $kitVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
-foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport') {
+foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache') {
     Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
 }
 if (-not $FixesPath) { $FixesPath = Join-Path $here 'fixes' }
@@ -37,15 +40,34 @@ if ($Resume) {
         if (-not $PSBoundParameters.ContainsKey('OutputRoot') -and $p -and $p.Value) { $OutputRoot = [string]$p.Value }
         $p = $peek.PSObject.Properties['LaborTimesPath']
         if (-not $PSBoundParameters.ContainsKey('LaborTimesPath') -and $p -and $p.Value) { $LaborTimesPath = [string]$p.Value }
+        $p = $peek.PSObject.Properties['CacheRoot']
+        if (-not $PSBoundParameters.ContainsKey('CacheRoot') -and $p -and $p.Value) { $CacheRoot = [string]$p.Value }
     } catch { }
 }
 if (-not $OutputRoot) { $OutputRoot = Join-Path $here 'output' }
 if (-not $LaborTimesPath) { $LaborTimesPath = Join-Path $here 'labor-times.json' }
+if (-not $CacheRoot) { $CacheRoot = Join-Path $here 'cache' }
+$toolCatalog = Join-Path $here 'engine\tool-catalog.json'
 
 $library = @(Get-FixLibrary -Path $FixesPath)
 
 if ($ListFixes) {
     $library | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Risk = $_.Risk; Area = $_.Area; Title = $_.Title } } | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+    exit 0
+}
+
+if ($RefreshCache) {
+    $offline = $true
+    if (-not ($OfflineForTest -and $env:RK_TEST -eq '1')) { $offline = -not (Test-Internet) }
+    if ($offline) { Write-Host 'No internet: checking the cached tools only.' -ForegroundColor Yellow }
+    New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
+    $results = @(Update-KitToolCache -CacheRoot $CacheRoot -CatalogPath $toolCatalog -Offline:$offline)
+    $results | ForEach-Object {
+        $status = 'Not available'
+        if ($_.Available) { $status = 'Ready' }
+        [pscustomobject]@{ Id = $_.Id; Status = $status; Version = $_.Version; Note = $_.Reason }
+    } | Format-Table -AutoSize -Wrap | Out-String -Width 200 | Write-Output
+    if (@($results | Where-Object { -not $_.Available }).Count -gt 0) { exit 1 }
     exit 0
 }
 
@@ -115,7 +137,7 @@ try {
             $selectedIds = @($session.Plan)
             $Resume = $session.Directory
         } else {
-            $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket -KitVersion $kitVersion -LaborTimesPath $LaborTimesPath
+            $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket -KitVersion $kitVersion -LaborTimesPath $LaborTimesPath -CacheRoot $CacheRoot
             $session.ScanType = $Scan
             Save-RepairSession $session
         }
@@ -232,6 +254,9 @@ try {
         Log = { param($r) Write-ActionLog -Session $session -Record $r; if ($r.status) { Write-Host ("  {0} {1} {2}" -f $r.fix, $r.step, $r.status) } }
         OnReport = { Write-CustomerReport -Session $session -LaborTable $labor -Folder $ReportFolder | Out-Null }
         ToolsDir = (Join-Path $here 'tools')
+        CacheRoot = $CacheRoot
+        ToolCatalogPath = $toolCatalog
+        GetTool = { param($Id) Get-KitTool -Id $Id -CacheRoot $CacheRoot -CatalogPath $toolCatalog -Offline:(-not (Test-Internet)) }
         Findings = $findings
     }
     $state = Invoke-RepairPlan -Session $session -Plan $plan -Context $context -LauncherPath $PSCommandPath -LockedIds $gate.LockedIds
