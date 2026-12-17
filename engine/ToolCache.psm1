@@ -260,4 +260,46 @@ function Update-KitToolCache {
     }
 }
 
-Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher, Send-ToolHttpRequest, Save-ToolDownload, Test-ToolFile, Get-ToolSidecar, Test-ToolFresh, Get-KitTool, Update-KitToolCache
+function Import-KitToolModule {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Tool, [Parameter(Mandatory)][string]$ModuleName, [Parameter(Mandatory)][string]$Destination)
+    if (-not (Get-TcProp $Tool 'Available') -or -not (Get-TcProp $Tool 'Path')) { throw "Tool $(Get-TcProp $Tool 'Id') is not available: $(Get-TcProp $Tool 'Reason')" }
+    if ($ModuleName -notmatch '^[A-Za-z0-9._-]+$') { throw "Bad module name '$ModuleName'." }
+    # Hash and extract the same bytes, so a file swapped after verification is never loaded.
+    $bytes = [IO.File]::ReadAllBytes([string]$Tool.Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+    if ($hash -ne ([string](Get-TcProp $Tool 'Sha256')).ToLowerInvariant()) { throw "The package for $($Tool.Id) changed since it was verified." }
+    $target = Join-Path $Destination $ModuleName
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    $root = [IO.Path]::GetFullPath($target).TrimEnd('\') + '\'
+    Add-Type -AssemblyName System.IO.Compression
+    $ms = New-Object IO.MemoryStream(, $bytes)
+    $zip = New-Object IO.Compression.ZipArchive($ms, [IO.Compression.ZipArchiveMode]::Read)
+    try {
+        foreach ($e in $zip.Entries) {
+            if (-not $e.Name) { continue }
+            $name = [Uri]::UnescapeDataString($e.FullName).Replace('/', '\')
+            if ($name -match '^(_rels|package)\\' -or $name -eq '[Content_Types].xml' -or ($name -like '*.nuspec' -and $name -notmatch '\\')) { continue }
+            $dest = [IO.Path]::GetFullPath((Join-Path $target $name))
+            if (-not $dest.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe path in package: $($e.FullName)" }
+            New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+            $in = $e.Open()
+            try {
+                $out = [IO.File]::Create($dest)
+                try { $in.CopyTo($out) } finally { $out.Dispose() }
+            } finally { $in.Dispose() }
+        }
+    } catch {
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    } finally {
+        $zip.Dispose(); $ms.Dispose()
+    }
+    $psd1 = Join-Path $target "$ModuleName.psd1"
+    if (-not (Test-Path -LiteralPath $psd1)) { throw "The package has no $ModuleName.psd1." }
+    Import-Module $psd1 -Force -Global -PassThru
+}
+
+Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher, Send-ToolHttpRequest, Save-ToolDownload, Test-ToolFile, Get-ToolSidecar, Test-ToolFresh, Get-KitTool, Update-KitToolCache, Import-KitToolModule
