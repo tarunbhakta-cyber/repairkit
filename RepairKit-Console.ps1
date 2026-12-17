@@ -28,7 +28,7 @@ $here = Split-Path -Parent $PSCommandPath
 $kitVersion = $null
 $versionFile = Join-Path $here 'VERSION'
 if (Test-Path -LiteralPath $versionFile) { $kitVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
-foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache') {
+foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache', 'WindowsUpdate') {
     Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
 }
 if (-not $FixesPath) { $FixesPath = Join-Path $here 'fixes' }
@@ -264,6 +264,9 @@ try {
         ToolCatalogPath = $toolCatalog
         GetTool = { param($Id) Get-KitTool -Id $Id -CacheRoot $CacheRoot -CatalogPath $toolCatalog -Offline:(-not (Test-Internet)) }
         Findings = $findings
+        Mode = 'Repair'
+        IncludeFeatureUpdates = $false
+        SessionStartedAt = [string]$session.StartedAt
     }
     $state = Invoke-RepairPlan -Session $session -Plan $plan -Context $context -LauncherPath $PSCommandPath -LockedIds $gate.LockedIds
     $final = ($state -eq 'Completed')

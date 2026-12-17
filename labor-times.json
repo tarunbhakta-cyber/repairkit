@@ -3,6 +3,16 @@
   "scan": { "Quick": 30, "Full": 60, "None": 0 },
   "fixes": {
     "Power.FastStartup": { "Disable Fast Startup": 10 },
-    "Print.Spooler": { "Restart print spooler and clear stuck jobs": 20 }
+    "Print.Spooler": { "Restart print spooler and clear stuck jobs": 20 },
+    "Update.Windows": {
+      "Install Windows updates (round 1)": 30,
+      "Install Windows updates (round 2)": 15,
+      "Install Windows updates (round 3)": 15,
+      "Install Windows updates (round 4)": 15,
+      "Install Windows updates (round 5)": 15,
+      "Install Windows updates (round 6)": 15,
+      "Install Windows updates (round 7)": 15,
+      "Install Windows updates (round 8)": 15
+    }
   }
 }
