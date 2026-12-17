@@ -142,4 +142,151 @@ function Invoke-WuaWorker {
     }
 }
 
-Export-ModuleMember -Function ConvertTo-WuUpdateRecord, Find-WuUpdates, Install-WuUpdates, Get-WuHistory, Get-WuErrorText, Invoke-WuaWorker
+function Select-WuUpdates {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][object[]]$Updates = @(),
+        [switch]$IncludeFeature,
+        [AllowEmptyCollection()][string[]]$Exclude = @(),
+        [ValidateSet('All', 'NonDisplay', 'Display')][string]$DriverFilter = 'All'
+    )
+    foreach ($u in @($Updates | Where-Object { $null -ne $_ })) {
+        $title = [string]$u.Title
+        if ($title -match '\bPreview\b') { continue }
+        if ([bool]$u.BrowseOnly) { continue }
+        $isFeature = ($title -match 'Feature update') -or (@($u.Categories) -contains 'Upgrades')
+        if ($isFeature -and -not $IncludeFeature) { continue }
+        if (@($Exclude) -contains [string]$u.Id) { continue }
+        $isDisplay = ([string]$u.DriverClass) -eq 'Display'
+        if ($DriverFilter -eq 'NonDisplay' -and $isDisplay) { continue }
+        if ($DriverFilter -eq 'Display' -and -not $isDisplay) { continue }
+        $u
+    }
+}
+
+function Get-WuStatePath {
+    param([string]$SessionDirectory, [string]$Name)
+    Join-Path $SessionDirectory ('wu-{0}.json' -f $Name)
+}
+
+function Read-WuState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][string]$Name)
+    $st = @{ attempts = @{}; titles = @{}; installed = @(); givenUp = @(); allowDisplay = $false; done = $false }
+    $p = Get-WuStatePath $SessionDirectory $Name
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $st }
+    $doc = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    foreach ($k in 'attempts', 'titles') {
+        $o = $doc.PSObject.Properties[$k]
+        if ($o -and $o.Value) { foreach ($q in $o.Value.PSObject.Properties) { $st[$k][$q.Name] = $q.Value } }
+    }
+    foreach ($k in 'installed', 'givenUp') {
+        $o = $doc.PSObject.Properties[$k]
+        if ($o -and $o.Value) { $st[$k] = @($o.Value | ForEach-Object { [string]$_ }) }
+    }
+    foreach ($k in 'allowDisplay', 'done') {
+        $o = $doc.PSObject.Properties[$k]
+        if ($o) { $st[$k] = [bool]$o.Value }
+    }
+    $st
+}
+
+function Save-WuState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][hashtable]$State)
+    $p = Get-WuStatePath $SessionDirectory $Name
+    $doc = [ordered]@{
+        attempts = $State.attempts; titles = $State.titles; installed = @($State.installed); givenUp = @($State.givenUp)
+        allowDisplay = [bool]$State.allowDisplay; done = [bool]$State.done
+    }
+    [IO.File]::WriteAllText("$p.tmp", (ConvertTo-Json -InputObject $doc -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath "$p.tmp" -Destination $p -Force
+}
+
+function Invoke-WuRound {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SessionDirectory,
+        [Parameter(Mandatory)][string]$Name,
+        [ValidateSet('Software', 'Driver')][string]$Type = 'Software',
+        [switch]$IncludeFeature,
+        [ValidateSet('All', 'NonDisplay', 'Display')][string]$DriverFilter = 'All',
+        [int]$InstallTimeoutSec = 7200
+    )
+    $state = Read-WuState -SessionDirectory $SessionDirectory -Name $Name
+    $found = @(Invoke-WuaWorker -Action Search -Type $Type)
+    $todo = @(Select-WuUpdates -Updates $found -IncludeFeature:$IncludeFeature -Exclude @($state.givenUp) -DriverFilter $DriverFilter)
+    if ($todo.Count -eq 0) {
+        $state.done = $true
+        Save-WuState -SessionDirectory $SessionDirectory -Name $Name -State $state
+        return @{ NeedsReboot = $false; Installed = 0 }
+    }
+    foreach ($u in $todo) { $state.titles[[string]$u.Id] = [string]$u.Title }
+    $r = Invoke-WuaWorker -Action Install -Type $Type -Ids @($todo | ForEach-Object { [string]$_.Id }) -TimeoutSec $InstallTimeoutSec
+    $ok = 0
+    $failed = @()
+    foreach ($x in @($r.Results)) {
+        if ($null -eq $x) { continue }
+        $id = [string]$x.Id
+        if (@(2, 3) -contains [int]$x.ResultCode) {
+            $ok++
+            if (@($state.installed) -notcontains $id) { $state.installed = @($state.installed) + $id }
+        } else {
+            $n = 1
+            if ($state.attempts.ContainsKey($id)) { $n = [int]$state.attempts[$id] + 1 }
+            $state.attempts[$id] = $n
+            if ($n -ge 2 -and @($state.givenUp) -notcontains $id) { $state.givenUp = @($state.givenUp) + $id }
+            $failed += ('{0} (0x{1:X8})' -f [string]$x.Title, [int]$x.HResult)
+        }
+    }
+    Save-WuState -SessionDirectory $SessionDirectory -Name $Name -State $state
+    if ($ok -eq 0) { throw "No update installed in this round: $($failed -join '; ')" }
+    @{ NeedsReboot = [bool]$r.RebootRequired; Installed = $ok }
+}
+
+function Test-WuComplete {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SessionDirectory,
+        [Parameter(Mandatory)][string]$Name,
+        [ValidateSet('Software', 'Driver')][string]$Type = 'Software',
+        [switch]$IncludeFeature,
+        [ValidateSet('All', 'NonDisplay', 'Display')][string]$DriverFilter = 'All'
+    )
+    $state = Read-WuState -SessionDirectory $SessionDirectory -Name $Name
+    $titleOf = { param($id) if ($state.titles.ContainsKey($id)) { [string]$state.titles[$id] } else { $id } }
+    $found = @(Invoke-WuaWorker -Action Search -Type $Type)
+    $left = @(Select-WuUpdates -Updates $found -IncludeFeature:$IncludeFeature -Exclude @($state.givenUp) -DriverFilter $DriverFilter)
+    $missing = @()
+    if (@($state.installed).Count -gt 0) {
+        $hist = @(Invoke-WuaWorker -Action History -TimeoutSec 600)
+        foreach ($id in @($state.installed)) {
+            $ok = @($hist | Where-Object { $null -ne $_ -and [string]$_.Id -eq $id -and @(2, 3) -contains [int]$_.ResultCode })
+            if ($ok.Count -eq 0) { $missing += (& $titleOf $id) }
+        }
+    }
+    $given = @(@($state.givenUp) | ForEach-Object { & $titleOf $_ })
+    $parts = @("Installed $(@($state.installed).Count) update(s).")
+    if ($left.Count -gt 0) { $parts += "$($left.Count) still pending: $(@($left | ForEach-Object { $_.Title }) -join '; ')." }
+    if ($missing.Count -gt 0) { $parts += "Not confirmed by update history: $($missing -join '; ')." }
+    if ($given.Count -gt 0) { $parts += "Failed twice and skipped for this session: $($given -join '; ')." }
+    @{ Passed = (($left.Count -eq 0) -and ($missing.Count -eq 0) -and ($given.Count -eq 0)); Detail = ($parts -join ' ') }
+}
+
+function Get-WuPolicyNote {
+    [CmdletBinding()]
+    param()
+    $base = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    $managed = $false
+    $p = Get-ItemProperty -Path $base -ErrorAction SilentlyContinue
+    if ($p) {
+        if ($p.PSObject.Properties['WUServer'] -and $p.WUServer) { $managed = $true }
+        if ($p.PSObject.Properties['DisableWindowsUpdateAccess'] -and [int]$p.DisableWindowsUpdateAccess -eq 1) { $managed = $true }
+    }
+    $au = Get-ItemProperty -Path "$base\AU" -ErrorAction SilentlyContinue
+    if ($au -and $au.PSObject.Properties['NoAutoUpdate'] -and [int]$au.NoAutoUpdate -eq 1) { $managed = $true }
+    if ($managed) { return 'Windows Update is managed by a policy (for example a management agent); updates may be blocked. RepairKit does not change these policies.' }
+    ''
+}
+
+Export-ModuleMember -Function ConvertTo-WuUpdateRecord, Find-WuUpdates, Install-WuUpdates, Get-WuHistory, Get-WuErrorText, Invoke-WuaWorker, Select-WuUpdates, Read-WuState, Save-WuState, Invoke-WuRound, Test-WuComplete, Get-WuPolicyNote
