@@ -27,6 +27,13 @@ Describe 'AV.Scan' {
         $d.Applies | Should -BeTrue; $d.Why | Should -Match 'not the active antivirus'
         $p = & $script:fix.Precheck $script:ctx
         $p.Ok | Should -BeFalse; $p.Reason | Should -Match 'not the active antivirus'
+        $p.Report | Should -Be 'Microsoft Defender is not the active antivirus on this PC.'
+    }
+    It 'Precheck gives a customer sentence when the Defender status cannot be read' {
+        Mock Get-DefenderState { [pscustomobject]@{ Available = $false; Reason = 'Microsoft Defender status is not available: RPC failed'; SignatureAgeHours = $null; SignatureVersion = ''; QuickScanEnd = $null; FullScanEnd = $null } }
+        $p = & $script:fix.Precheck $script:ctx
+        $p.Ok | Should -BeFalse
+        $p.Report | Should -Be 'Microsoft Defender status could not be read on this PC.'
     }
     It 'Precheck passes when Defender is the active antivirus' {
         Mock Get-DefenderState { S }

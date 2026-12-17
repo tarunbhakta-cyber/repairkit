@@ -97,12 +97,20 @@ function Invoke-Fix {
             }
             if (-not $d.Applies) { return (& $finish 'NotNeeded' ([string]$d.Why)) }
         }
-        if ($Fix.ContainsKey('Precheck') -and $Fix.Precheck) {
+        # Preconditions guard the start of a fix only: a run resumed after a restart has already begun.
+        if ($StartStep -eq 0 -and $Fix.ContainsKey('Precheck') -and $Fix.Precheck) {
             $p = Get-CheckHashtable @(& $Fix.Precheck $Context)
             if ($null -eq $p -or -not ($p['Ok'] -is [bool])) {
                 return (& $finish 'Failed' 'Check failed: Precheck returned an invalid result')
             }
-            if (-not $p['Ok']) { return (& $finish 'Skipped' ([string]$p['Reason'])) }
+            if (-not $p['Ok']) {
+                # The customer sees 'could not be started' and this note under Recommendations: the Precheck's
+                # optional customer-safe 'Report', else its Reason.
+                $lastReport = ([string]$p['Reason']).Trim()
+                if ($p.ContainsKey('Report') -and $null -ne $p['Report'] -and ([string]$p['Report']).Trim()) { $lastReport = ([string]$p['Report']).Trim() }
+                $result | Add-Member -NotePropertyName SkipReason -NotePropertyValue 'Precheck' -Force
+                return (& $finish 'Skipped' ([string]$p['Reason']))
+            }
         }
         if ($Fix.NeedsNet) {
             $testNet = $Context['TestInternet']

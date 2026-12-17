@@ -16,7 +16,12 @@
     }
     Precheck = { param($Ctx)
         $s = Get-DefenderState
-        if (-not $s.Available) { return @{ Ok = $false; Reason = [string]$s.Reason } }
+        # Reason is for the technician; Report is the customer-safe sentence for the report.
+        if (-not $s.Available) {
+            $customer = 'Microsoft Defender is not the active antivirus on this PC.'
+            if ([string]$s.Reason -like 'Microsoft Defender status is not available*') { $customer = 'Microsoft Defender status could not be read on this PC.' }
+            return @{ Ok = $false; Reason = [string]$s.Reason; Report = $customer }
+        }
         @{ Ok = $true; Reason = '' }
     }
     Steps = @(

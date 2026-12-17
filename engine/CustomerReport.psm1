@@ -93,6 +93,7 @@ function Get-CustomerStatusText {
         'Skipped' {
             $m = [string](Get-PropValue $Result 'Message')
             if ($m -eq 'No internet connection.') { 'Not performed - no internet connection was available' }
+            elseif ([string](Get-PropValue $Result 'SkipReason') -eq 'Precheck') { 'Not performed - could not be started (see recommendations below)' }
             elseif ($m -eq 'Not approved by technician.') { 'Not performed - declined by technician' }
             elseif ($m -like 'Locked:*') { 'Not performed - postponed until the hardware issue below is resolved' }
             else { 'Not performed - not needed at this time' }

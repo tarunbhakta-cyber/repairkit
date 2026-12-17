@@ -119,6 +119,17 @@ Describe 'Customer report hardening' {
         $content | Should -Match 'Not performed - declined by technician'
         $content | Should -Not -Match 'Not approved by technician'
     }
+    It 'shows a Precheck skip as could not be started, with the reason under Recommendations' {
+        $s = New-ReportSession
+        $s.Results += [pscustomobject]@{ Id = 'AV.Scan'; Title = 'Scan for malware'; Summary = 'A.'; Status = 'Skipped'; Message = 'tech detail'; Steps = @()
+            SkipReason = 'Precheck'; ReportNote = 'Microsoft Defender is not the active antivirus on this PC.' }
+        $html = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $TestDrive -Final
+        $content = Get-Content -LiteralPath $html -Raw
+        $content | Should -Match 'Not performed - could not be started \(see recommendations below\)'
+        $content | Should -Match 'Scan for malware: Microsoft Defender is not the active antivirus on this PC\.'
+        $content | Should -Not -Match 'not needed at this time'
+        $content | Should -Not -Match 'tech detail'
+    }
     It 'lists each fix ReportNote under Recommendations, prefixed by the fix title' {
         $s = New-ReportSession
         $s.Attention = @()

@@ -71,6 +71,35 @@ Describe 'Invoke-Fix' {
         }
         $script:ran.Count | Should -Be 0
     }
+    It 'does not run the Precheck on resume, so a fix begun before a restart continues' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { @{ NeedsReboot = $true } } }, @{ Name = 'b'; Run = { $script:ran.Add('b') } }) -Verify { @{ Passed = ($script:ran -contains 'b'); Detail = 'v' } }
+        $fix.Precheck = { $script:ran.Add('precheck'); @{ Ok = $false; Reason = 'On battery' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx) -StartStep 1
+        $r.Status | Should -Be 'Fixed'
+        @($script:ran) | Should -Be @('b')
+    }
+    It 'marks a Precheck skip and puts its customer note on the result' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $fix.Precheck = { @{ Ok = $false; Reason = 'Battery is at 20%. Connect the charger before installing updates.' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Skipped'
+        $r.SkipReason | Should -Be 'Precheck'
+        $r.ReportNote | Should -Be 'Battery is at 20%. Connect the charger before installing updates.'
+        $fix.Precheck = { @{ Ok = $false; Reason = 'tech detail'; Report = 'Customer sentence.' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Message | Should -Be 'tech detail'
+        $r.ReportNote | Should -Be 'Customer sentence.'
+        $script:ran.Count | Should -Be 0
+    }
+    It 'does not mark other skips as Precheck skips' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $fix.NeedsNet = $true
+        $ctx = New-Ctx; $ctx.TestInternet = { $false }
+        $r = Invoke-Fix -Fix $fix -Context $ctx
+        $r.Status | Should -Be 'Skipped'
+        $r.PSObject.Properties['SkipReason'] | Should -BeNullOrEmpty
+        $r.PSObject.Properties['ReportNote'] | Should -BeNullOrEmpty
+    }
     It 'returns Skipped when offline and the fix needs internet' {
         $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = '' } }
         $fix.NeedsNet = $true
