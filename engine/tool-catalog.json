@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "tools": [
+    {
+      "id": "ms.defender-defs",
+      "title": "Microsoft Defender security intelligence (x64)",
+      "url": "https://go.microsoft.com/fwlink/?LinkID=121721&arch=x64",
+      "fileName": "mpam-fe.exe",
+      "hosts": [ "go.microsoft.com", "definitionupdates.microsoft.com", "download.microsoft.com", "*.download.microsoft.com" ],
+      "verify": { "type": "authenticode", "publisher": "Microsoft Corporation" },
+      "version": null,
+      "maxAgeHours": 24
+    },
+    {
+      "id": "lenovo.lsuclient",
+      "title": "LSUClient PowerShell module (Lenovo updates)",
+      "url": "https://www.powershellgallery.com/api/v2/package/LSUClient/1.8.2",
+      "fileName": "lsuclient.1.8.2.nupkg",
+      "hosts": [ "www.powershellgallery.com", "cdn.powershellgallery.com" ],
+      "verify": { "type": "sha256", "sha256": "a69ea83adb53a9c4361b96734b901d8051c78d4817d1b4988c1d662b2b39eb96" },
+      "version": "1.8.2",
+      "maxAgeHours": 24
+    }
+  ]
+}
