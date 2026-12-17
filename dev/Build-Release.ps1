@@ -12,9 +12,10 @@ param(
     [string]$PublicKeyPath,
     [string]$LauncherVersion,
     [string]$MinLauncher = '1.0.0',
-    [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot)
+    [string]$RepoRoot
 )
 $ErrorActionPreference = 'Stop'
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 Import-Module (Join-Path $PSScriptRoot 'ReleaseSigning.psm1') -Force
 Import-Module (Join-Path $RepoRoot 'engine\Common.psm1') -Force
 Import-Module (Join-Path $RepoRoot 'launcher\KitUpdate.psm1') -Force

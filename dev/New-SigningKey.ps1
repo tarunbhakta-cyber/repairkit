@@ -9,13 +9,14 @@
 param(
     [Parameter(Mandatory)][string]$BackupPath,
     [string]$ContainerName = 'RepairKit-Release',
-    [string]$PublicKeyPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'launcher\release-key.xml'),
+    [string]$PublicKeyPath,
     [Security.SecureString]$Passphrase,
     [ValidateRange(2048, 16384)][int]$KeySize = 3072,
     [switch]$Restore,
     [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
+if (-not $PublicKeyPath) { $PublicKeyPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'launcher\release-key.xml' }
 Import-Module (Join-Path $PSScriptRoot 'ReleaseSigning.psm1') -Force
 
 function ConvertTo-PlainText {

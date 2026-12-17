@@ -15,10 +15,11 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Pinned')][switch]$PinSha256,
     [string]$Version,
     [int]$MaxAgeHours = 24,
-    [string]$CatalogPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'engine\tool-catalog.json'),
+    [string]$CatalogPath,
     [int]$TimeoutSec = 600
 )
 $ErrorActionPreference = 'Stop'
+if (-not $CatalogPath) { $CatalogPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'engine\tool-catalog.json' }
 Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'engine\ToolCache.psm1')
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('rk-tool-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null

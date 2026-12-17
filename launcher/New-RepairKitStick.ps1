@@ -8,9 +8,10 @@
 param(
     [Parameter(Mandatory)][string]$Target,
     [Parameter(Mandatory)][string]$Source,
-    [string]$PublicKeyPath = (Join-Path $PSScriptRoot 'release-key.xml')
+    [string]$PublicKeyPath
 )
 $ErrorActionPreference = 'Stop'
+if (-not $PublicKeyPath) { $PublicKeyPath = Join-Path $PSScriptRoot 'release-key.xml' }
 Import-Module (Join-Path $PSScriptRoot 'KitUpdate.psm1') -Force
 if (-not (Test-Path -LiteralPath $PublicKeyPath -PathType Leaf)) { throw "No release public key at $PublicKeyPath." }
 $publicKey = Get-Content -LiteralPath $PublicKeyPath -Raw
