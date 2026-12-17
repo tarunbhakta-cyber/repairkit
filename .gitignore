@@ -6,3 +6,8 @@ tools/*.wim
 tools/*.esd
 .superpowers/
 .devmodules/
+release-out/
+kit/
+cache/
+config/
+*.backup

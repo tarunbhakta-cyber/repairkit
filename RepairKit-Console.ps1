@@ -22,6 +22,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath
+$kitVersion = $null
+$versionFile = Join-Path $here 'VERSION'
+if (Test-Path -LiteralPath $versionFile) { $kitVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
 foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport') {
     Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
 }
@@ -102,7 +105,7 @@ try {
             $selectedIds = @($session.Plan)
             $Resume = $session.Directory
         } else {
-            $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket
+            $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket -KitVersion $kitVersion
             $session.ScanType = $Scan
             Save-RepairSession $session
         }

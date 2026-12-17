@@ -2,7 +2,7 @@ Set-StrictMode -Version 2.0
 
 function New-RepairSession {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$OutputRoot, [string]$Ticket)
+    param([Parameter(Mandatory)][string]$OutputRoot, [string]$Ticket, [string]$KitVersion)
     $safeTicket = 'NoTicket'
     if ($Ticket) { $safeTicket = ($Ticket -replace '[^\w\-]', '_') }
     $dir = Join-Path $OutputRoot ("{0}-{1}" -f $safeTicket, (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -13,6 +13,7 @@ function New-RepairSession {
         SchemaVersion = 1
         Id = [guid]::NewGuid().ToString()
         Ticket = $Ticket
+        KitVersion = $KitVersion
         Directory = $dir
         Computer = $env:COMPUTERNAME
         ComputerModel = $model
