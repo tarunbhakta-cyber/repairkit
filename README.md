@@ -111,3 +111,27 @@ See `docs/diagnostic-method.md` for the evidence tiers behind the weights.
 - List fixes: `.\RepairKit-Console.ps1 -ListFixes`
 - Fix one thing without a scan: `.\RepairKit-Console.ps1 -Scan None -Fix Print.Spooler`
 - Labor times on the customer report come from `labor-times.json` (edit to match your shop's rates).
+
+## RepairKit updates and USB sticks
+
+RepairKit updates itself from signed releases. A stick looks like this:
+
+```
+RepairKit.cmd        double-click to start (asks for admin rights)
+kit\                 launcher and the installed versions (managed by updates)
+config\              labor-times.json and settings.json (yours; updates never change them)
+tools\               your Windows ISOs
+output\              session folders
+```
+
+- **Make a stick:** `powershell -ExecutionPolicy Bypass -File launcher\New-RepairKitStick.ps1 -Target E:\ -Source github:<owner>/<repo>`
+- **Update:** automatic at startup when online, never during an unfinished session. Start with `-NoUpdate` to skip.
+- **Roll back:** `RepairKit.cmd -Rollback` (from an elevated prompt). The rolled-back version is skipped until a newer release appears.
+- **Read-only media (ISO):** RepairKit runs as-is; `-CopyToLocal` copies it to `C:\ProgramData\RepairKit` and updates it there.
+- **Offline source:** any folder made by `dev\Build-Release.ps1` (a share or a master stick) works as `updateSource` in `config\settings.json`.
+
+### Publishing (publisher's PC only)
+
+1. Once: `dev\New-SigningKey.ps1 -BackupPath <offline place>\repairkit-signing.backup`, then commit `launcher\release-key.xml`. Keep the backup and its passphrase offline; `-Restore` re-imports them on a new PC.
+2. Once before the repository goes public: `dev\Test-PublicReady.ps1` must pass.
+3. Each release: bump `VERSION`, commit, push, then `dev\Publish-Release.ps1 -Owner <owner> -Repo <repo>`.
