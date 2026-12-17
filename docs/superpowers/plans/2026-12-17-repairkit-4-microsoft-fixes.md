@@ -493,7 +493,7 @@ Describe 'Invoke-WuRound' {
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((R 'bad' 'Bad update')) }
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Install' } {
             [pscustomobject]@{ RebootRequired = $false; Results = @([pscustomobject]@{ Id = 'bad'; Title = 'Bad update'; ResultCode = 4; HResult = -2145124318 }) } }
-        { Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Windows' } | Should -Throw '*Bad update (0x8024001E)*'
+        { Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Windows' } | Should -Throw '*Bad update (0x80240022)*'
         (Read-WuState -SessionDirectory $script:d -Name 'Update.Windows').attempts['bad'] | Should -Be 1
         { Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Windows' } | Should -Throw
         @((Read-WuState -SessionDirectory $script:d -Name 'Update.Windows').givenUp) | Should -Be @('bad')
