@@ -11,21 +11,30 @@ param(
     [string]$ContainerName = 'RepairKit-Release',
     [string]$PublicKeyPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'launcher\release-key.xml'),
     [Security.SecureString]$Passphrase,
-    [int]$KeySize = 3072,
+    [ValidateRange(2048, 16384)][int]$KeySize = 3072,
     [switch]$Restore,
     [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'ReleaseSigning.psm1') -Force
 
+function ConvertTo-PlainText {
+    param([Security.SecureString]$Secure)
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
+function Test-PassphraseMatch {
+    param([Security.SecureString]$First, [Security.SecureString]$Second)
+    (ConvertTo-PlainText $First) -ceq (ConvertTo-PlainText $Second)
+}
+
 function Read-Passphrase {
     param([switch]$Confirm)
     $a = Read-Host 'Key backup passphrase (12+ characters)' -AsSecureString
     if ($Confirm) {
         $b = Read-Host 'Type it again' -AsSecureString
-        $pa = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($a))
-        $pb = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($b))
-        if ($pa -ne $pb) { throw 'The passphrases do not match.' }
+        if (-not (Test-PassphraseMatch $a $b)) { throw 'The passphrases do not match.' }
     }
     $a
 }

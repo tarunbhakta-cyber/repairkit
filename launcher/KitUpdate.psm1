@@ -195,9 +195,8 @@ function Get-FileSha256 {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Test-ManifestSignature {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$ManifestPath, [Parameter(Mandatory)][string]$SignaturePath, [Parameter(Mandatory)][string]$PublicKeyXml)
+function Test-SignatureBytes {
+    param([byte[]]$Data, [byte[]]$Signature, [string]$PublicKeyXml)
     try {
         $p = New-Object System.Security.Cryptography.CspParameters(24)
         $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider -ArgumentList $p
@@ -205,37 +204,57 @@ function Test-ManifestSignature {
             $rsa.PersistKeyInCsp = $false
             $rsa.FromXmlString($PublicKeyXml)
             if ($rsa.KeySize -lt 2048) { return $false }
-            return [bool]$rsa.VerifyData([IO.File]::ReadAllBytes($ManifestPath), 'SHA256', [IO.File]::ReadAllBytes($SignaturePath))
+            return [bool]$rsa.VerifyData($Data, 'SHA256', $Signature)
         } finally { $rsa.Clear() }
     } catch {
         return $false
     }
 }
 
-function Test-Sha256Text { param($Text) ([string]$Text) -match '^[0-9a-fA-F]{64}$' }
+function Test-ManifestSignature {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$ManifestPath, [Parameter(Mandatory)][string]$SignaturePath, [Parameter(Mandatory)][string]$PublicKeyXml)
+    try {
+        $data = [IO.File]::ReadAllBytes($ManifestPath)
+        $sig = [IO.File]::ReadAllBytes($SignaturePath)
+    } catch {
+        return $false
+    }
+    Test-SignatureBytes -Data $data -Signature $sig -PublicKeyXml $PublicKeyXml
+}
+
+function Test-Sha256Text { param($Text) ([string]$Text) -match '\A[0-9a-fA-F]{64}\z' }
 
 function Test-RelativeKitPath {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-    if ($Path.Contains('\') -or $Path.Contains(':') -or $Path.StartsWith('/')) { return $false }
-    foreach ($seg in $Path.Split('/')) { if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..') { return $false } }
+    foreach ($seg in $Path.Split('/')) {
+        if ($seg -notmatch '\A[A-Za-z0-9_][A-Za-z0-9._ -]*\z') { return $false }
+        if ($seg.EndsWith('.') -or $seg.EndsWith(' ')) { return $false }
+        if ($seg -match '\A(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|\z)') { return $false }
+    }
     $true
 }
 
 function Assert-FileEntries {
-    param($Entries, [string]$What)
+    param($Entries, [string]$What, [switch]$ProtectUserFolders)
     $list = @($Entries)
     if ($list.Count -eq 0) { throw "$What has no files" }
+    $seen = @{}
     foreach ($f in $list) {
-        if (-not (Test-RelativeKitPath ([string](Get-JsonProp $f 'path')))) { throw "$What has an unsafe path '$([string](Get-JsonProp $f 'path'))'" }
-        if (-not (Test-Sha256Text (Get-JsonProp $f 'sha256'))) { throw "$What has a bad sha256 for '$([string](Get-JsonProp $f 'path'))'" }
+        $path = [string](Get-JsonProp $f 'path')
+        if (-not (Test-RelativeKitPath $path)) { throw "$What has an unsafe path '$path'" }
+        if ($ProtectUserFolders -and ($path.Split('/')[0] -match '\A(config|tools|output)\z')) { throw "$What has an unsafe path '$path' (updates never write that folder)" }
+        $key = $path.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { throw "$What has a duplicate path '$path'" }
+        $seen[$key] = $true
+        if (-not (Test-Sha256Text (Get-JsonProp $f 'sha256'))) { throw "$What has a bad sha256 for '$path'" }
     }
 }
 
-function Read-ReleaseManifest {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
-    $m = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+function ConvertFrom-ReleaseManifestJson {
+    param([string]$Json)
+    $m = $Json | ConvertFrom-Json
     if ((Get-JsonProp $m 'schema') -ne 1) { throw 'unsupported schema' }
     $version = [string](Get-JsonProp $m 'version')
     if (-not (ConvertTo-KitVersion $version)) { throw "bad version '$version'" }
@@ -243,11 +262,17 @@ function Read-ReleaseManifest {
     $zip = Get-JsonProp $m 'zip'
     if ([string](Get-JsonProp $zip 'name') -ne "repairkit-$version.zip") { throw 'zip name does not match the version' }
     if (-not (Test-Sha256Text (Get-JsonProp $zip 'sha256'))) { throw 'bad zip sha256' }
-    Assert-FileEntries (Get-JsonProp $m 'files') 'files'
+    Assert-FileEntries (Get-JsonProp $m 'files') 'files' -ProtectUserFolders
     $launcher = Get-JsonProp $m 'launcher'
     if (-not (ConvertTo-KitVersion ([string](Get-JsonProp $launcher 'version')))) { throw 'bad launcher version' }
     Assert-FileEntries (Get-JsonProp $launcher 'files') 'launcher'
     $m
+}
+
+function Read-ReleaseManifest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    ConvertFrom-ReleaseManifestJson -Json (Get-Content -LiteralPath $Path -Raw)
 }
 
 function Test-ReleaseManifest {
@@ -260,10 +285,20 @@ function Test-ReleaseManifest {
         [Parameter(Mandatory)][string]$LauncherVersion
     )
     $fail = { param($r) [pscustomobject]@{ Valid = $false; Reason = $r; Manifest = $null; LauncherTooOld = $false } }
-    if (-not (Test-ManifestSignature -ManifestPath $ManifestPath -SignaturePath $SignaturePath -PublicKeyXml $PublicKeyXml)) {
+    # Read the bytes once: verify the signature over them, then parse these same bytes.
+    try {
+        $data = [IO.File]::ReadAllBytes($ManifestPath)
+        $sig = [IO.File]::ReadAllBytes($SignaturePath)
+    } catch {
         return & $fail 'The release signature does not match the RepairKit release key.'
     }
-    try { $m = Read-ReleaseManifest -Path $ManifestPath } catch { return & $fail "The release manifest is invalid: $($_.Exception.Message)" }
+    if (-not (Test-SignatureBytes -Data $data -Signature $sig -PublicKeyXml $PublicKeyXml)) {
+        return & $fail 'The release signature does not match the RepairKit release key.'
+    }
+    try {
+        $json = (New-Object System.Text.UTF8Encoding($false)).GetString($data).TrimStart([char]0xFEFF)
+        $m = ConvertFrom-ReleaseManifestJson -Json $json
+    } catch { return & $fail "The release manifest is invalid: $($_.Exception.Message)" }
     $installed = [version]'0.0.0'
     if ($InstalledVersion) { $installed = [version]$InstalledVersion }
     if ([version][string]$m.version -le $installed) { return & $fail "Release $($m.version) is not newer than the installed $InstalledVersion." }

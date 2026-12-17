@@ -103,6 +103,18 @@ Describe 'New-SigningKey.ps1' {
         Get-ReleasePublicKey -ContainerName $script:container2 | Should -Be $publicXml
         (Get-Content -LiteralPath $pub -Raw) | Should -Be $publicXml
     }
+    It 'rejects a passphrase confirmation that differs only in case' {
+        $script = Join-Path $PSScriptRoot '..\..\dev\New-SigningKey.ps1'
+        $global:RkAnswers = [System.Collections.Queue]@((ConvertTo-SecureString 'Correct Horse Battery' -AsPlainText -Force), (ConvertTo-SecureString 'correct horse battery' -AsPlainText -Force))
+        Mock Read-Host { $global:RkAnswers.Dequeue() }
+        { & $script -BackupPath (Join-Path $TestDrive 'y.backup') -ContainerName ('RepairKit-Test-' + [guid]::NewGuid().ToString('N')) -PublicKeyPath (Join-Path $TestDrive 'y.xml') -KeySize 2048 } | Should -Throw '*do not match*'
+        Test-Path -LiteralPath (Join-Path $TestDrive 'y.backup') | Should -BeFalse
+        Remove-Variable -Name RkAnswers -Scope Global
+    }
+    It 'refuses a key size below 2048' {
+        $script = Join-Path $PSScriptRoot '..\..\dev\New-SigningKey.ps1'
+        { & $script -BackupPath (Join-Path $TestDrive 'z.backup') -ContainerName ('RepairKit-Test-' + [guid]::NewGuid().ToString('N')) -PublicKeyPath (Join-Path $TestDrive 'z.xml') -Passphrase $script:pass -KeySize 1024 } | Should -Throw
+    }
     It 'refuses a short passphrase' {
         $script = Join-Path $PSScriptRoot '..\..\dev\New-SigningKey.ps1'
         { & $script -BackupPath (Join-Path $TestDrive 'x.backup') -ContainerName ('RepairKit-Test-' + [guid]::NewGuid().ToString('N')) -PublicKeyPath (Join-Path $TestDrive 'x.xml') -Passphrase (ConvertTo-SecureString 'short' -AsPlainText -Force) -KeySize 2048 } | Should -Throw '*12 characters*'
@@ -140,14 +152,28 @@ Describe 'Release manifest checks' {
         $r.LauncherTooOld | Should -BeTrue
     }
     It 'rejects unsafe file paths even when signed' -TestCases @(
-        @{ Bad = '../evil.ps1' }, @{ Bad = 'engine\Common.psm1' }, @{ Bad = '/abs.ps1' }, @{ Bad = 'C:/x.ps1' }, @{ Bad = 'a/./b.ps1' }, @{ Bad = '' }
+        @{ Bad = '../evil.ps1' }, @{ Bad = 'engine\Common.psm1' }, @{ Bad = '/abs.ps1' }, @{ Bad = 'C:/x.ps1' }, @{ Bad = 'a/./b.ps1' }, @{ Bad = '' },
+        @{ Bad = 'a//b' }, @{ Bad = 'dir/' }, @{ Bad = 'a/../b' }, @{ Bad = 'C:x' }, @{ Bad = '//srv/x' }, @{ Bad = 'NUL.txt' }, @{ Bad = 'a./b' }, @{ Bad = 'config/settings.json' }
     ) {
         param($Bad)
         $dir = Join-Path $TestDrive ('p' + [guid]::NewGuid().ToString('N'))
         $p = New-TestManifest $dir @{ files = @([ordered]@{ path = $Bad; sha256 = ('b' * 64) }) }
         $r = Test-ReleaseManifest -ManifestPath $p -SignaturePath (Join-Path $dir 'manifest.sig') -PublicKeyXml $script:key.PublicXml -InstalledVersion '1.0.0' -LauncherVersion '1.0.0'
         $r.Valid | Should -BeFalse
-        $r.Reason | Should -Match 'invalid'
+        $r.Reason | Should -Match 'unsafe path'
+    }
+    It 'rejects duplicate paths that differ only in case' {
+        $dir = Join-Path $TestDrive 'dup'
+        $p = New-TestManifest $dir @{ files = @([ordered]@{ path = 'engine/Common.psm1'; sha256 = ('b' * 64) }, [ordered]@{ path = 'Engine/common.psm1'; sha256 = ('c' * 64) }) }
+        $r = Test-ReleaseManifest -ManifestPath $p -SignaturePath (Join-Path $dir 'manifest.sig') -PublicKeyXml $script:key.PublicXml -InstalledVersion '1.0.0' -LauncherVersion '1.0.0'
+        $r.Valid | Should -BeFalse
+        $r.Reason | Should -Match 'duplicate path'
+    }
+    It 'accepts real shipped file names' {
+        $dir = Join-Path $TestDrive 'real'
+        $files = @('Run-RepairDiagnostics.cmd', 'templates/analysis-report.md', 'fixes/Power.FastStartup.ps1', 'engine/Common.psm1') | ForEach-Object { [ordered]@{ path = $_; sha256 = ('b' * 64) } }
+        $p = New-TestManifest $dir @{ files = @($files) }
+        (Test-ReleaseManifest -ManifestPath $p -SignaturePath (Join-Path $dir 'manifest.sig') -PublicKeyXml $script:key.PublicXml -InstalledVersion '1.0.0' -LauncherVersion '1.0.0').Valid | Should -BeTrue
     }
     It 'rejects malformed hashes, versions and zip names' -TestCases @(
         @{ Key = 'zip'; Value = [ordered]@{ name = 'repairkit-1.1.0.zip'; sha256 = 'xyz' } },
