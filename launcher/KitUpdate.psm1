@@ -486,8 +486,17 @@ function Save-LauncherUpdate {
         if ($Destination -eq $Layout.LauncherNew) {
             [IO.File]::WriteAllText((Join-Path $tmp 'verified'), [string]$Manifest.launcher.version, [Text.Encoding]::ASCII)
         }
-        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
-        Rename-Item -LiteralPath $tmp -NewName (Split-Path -Leaf $Destination)
+        $old = "$Destination.old"
+        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+        $hadOld = Test-Path -LiteralPath $Destination
+        if ($hadOld) { Rename-Item -LiteralPath $Destination -NewName (Split-Path -Leaf $old) }
+        try {
+            Rename-Item -LiteralPath $tmp -NewName (Split-Path -Leaf $Destination)
+        } catch {
+            if ($hadOld -and -not (Test-Path -LiteralPath $Destination)) { Rename-Item -LiteralPath $old -NewName (Split-Path -Leaf $Destination) }
+            throw
+        }
+        if ($hadOld) { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }
     } catch {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
         throw
@@ -505,12 +514,22 @@ function Invoke-KitUpdate {
         [int]$TimeoutSec = 10,
         [int]$DownloadTimeoutSec = 300
     )
-    $current = Get-CurrentKitVersion -Layout $Layout
-    $res = [pscustomobject]@{ Updated = $false; Version = $current; Reason = ''; LauncherStaged = $false }
+    $current = $null
+    $res = [pscustomobject]@{ Updated = $false; Version = $null; Reason = ''; LauncherStaged = $false }
     $installedPath = $null
     $switched = $false
     $keepInstalled = $false
     try {
+        $current = Get-CurrentKitVersion -Layout $Layout
+        $res.Version = $current
+        $verifiedFile = Join-Path $Layout.LauncherNew 'verified'
+        if (Test-Path -LiteralPath $verifiedFile -PathType Leaf) {
+            $stagedV = $null
+            try { $stagedV = ConvertTo-KitVersion ([string][IO.File]::ReadAllText($verifiedFile)).Trim() } catch { $stagedV = $null }
+            if (-not $stagedV -or [version]$stagedV -le [version]$LauncherVersion) {
+                Remove-Item -LiteralPath $Layout.LauncherNew -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
         $src = Get-ReleaseSource -Source $Source
         $latest = Get-LatestRelease -Source $src -TimeoutSec $TimeoutSec
         $installedV = [version]'0.0.0'
@@ -546,18 +565,30 @@ function Invoke-KitUpdate {
         }
         if ($check.LauncherTooOld) {
             $keepInstalled = $true
-            $res.Reason = "RepairKit $newVersion needs a newer launcher. The launcher update is staged; restart RepairKit to finish updating."
+            if ($res.LauncherStaged) {
+                $res.Reason = "RepairKit $newVersion needs a newer launcher. The launcher update is staged; restart RepairKit to finish updating."
+            } else {
+                $res.Reason = "RepairKit $newVersion needs launcher $([string]$m.minLauncher) or newer, but this release does not include one. Not updating."
+                $keepInstalled = $false
+            }
             return $res
         }
         Set-CurrentKitVersion -Layout $Layout -Version $newVersion
         $switched = $true
-        Clear-KitHold -Layout $Layout
-        $keep = @($newVersion)
-        if ($current) { $keep += $current }
-        Remove-OldKitVersions -Layout $Layout -Keep $keep
         $res.Updated = $true
         $res.Version = $newVersion
         if ($current) { $res.Reason = "Updated RepairKit $current -> $newVersion." } else { $res.Reason = "Installed RepairKit $newVersion." }
+        try {
+            Clear-KitHold -Layout $Layout
+            $keep = @($newVersion)
+            if ($current) { $keep += $current }
+            Remove-OldKitVersions -Layout $Layout -Keep $keep
+            if ($InstallLauncher -and (Test-Path -LiteralPath $Layout.LauncherNew)) {
+                Remove-Item -LiteralPath $Layout.LauncherNew -Recurse -Force
+            }
+        } catch {
+            $res.Reason += " (cleanup warning: $($_.Exception.Message))"
+        }
         return $res
     } catch {
         $res.Reason = "Update check failed: $($_.Exception.Message)"
@@ -579,8 +610,8 @@ function Invoke-KitRollback {
     if (-not $prev) {
         return [pscustomobject]@{ RolledBack = $false; From = $cur; To = $null; Reason = 'No earlier RepairKit version is kept on this stick.' }
     }
-    Set-CurrentKitVersion -Layout $Layout -Version $prev
     Set-KitHold -Layout $Layout -Version $cur
+    Set-CurrentKitVersion -Layout $Layout -Version $prev
     [pscustomobject]@{ RolledBack = $true; From = $cur; To = $prev; Reason = "Rolled back RepairKit $cur -> $prev. Version $cur will not be installed again; the next newer release will be." }
 }
 

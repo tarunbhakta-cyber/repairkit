@@ -8,6 +8,7 @@ BeforeAll {
     $script:r101 = New-TestRelease -Version '1.0.1' -OutDir (Join-Path $TestDrive 'r101') -Key $script:key -LauncherVersion '1.0.1'
     $script:rWrongKey = New-TestRelease -Version '1.0.2' -OutDir (Join-Path $TestDrive 'rwrong') -Key $script:otherKey
     $script:rNeedsLauncher = New-TestRelease -Version '1.0.3' -OutDir (Join-Path $TestDrive 'rneeds') -Key $script:key -LauncherVersion '2.0.0' -MinLauncher '2.0.0'
+    $script:rNoLauncher = New-TestRelease -Version '1.0.4' -OutDir (Join-Path $TestDrive 'rnolauncher') -Key $script:key -MinLauncher '2.0.0'
     $script:tampered = Join-Path $TestDrive 'rtampered'
     Copy-Item -LiteralPath $script:r101.OutDir -Destination $script:tampered -Recurse
     $mp = Join-Path $script:tampered 'manifest.json'
@@ -80,6 +81,57 @@ Describe 'Invoke-KitUpdate' {
         $r.Reason | Should -Match 'restart RepairKit'
         Get-CurrentKitVersion -Layout $l | Should -Be '1.0.0'
         (Get-Content -LiteralPath (Join-Path $l.LauncherNew 'verified') -Raw).Trim() | Should -Be '2.0.0'
+        Test-Path -LiteralPath (Join-Path $l.Versions '1.0.3') | Should -BeTrue
+    }
+    It 'does not update and says so when the release needs a launcher it does not ship' {
+        $l = New-Layout
+        Update $l $script:r100.OutDir -Launcher '0.0.0' -InstallLauncher | Out-Null
+        $r = Update $l $script:rNoLauncher.OutDir
+        $r.Updated | Should -BeFalse
+        $r.LauncherStaged | Should -BeFalse
+        $r.Reason | Should -Not -Match 'staged'
+        Get-CurrentKitVersion -Layout $l | Should -Be '1.0.0'
+        @(Get-InstalledKitVersions -Layout $l) | Should -Be @('1.0.0')
+    }
+    It 'never throws, even when reading the current version fails' {
+        $l = New-Layout
+        Mock Get-CurrentKitVersion -ModuleName KitUpdate { throw 'pointer unreadable' }
+        $r = Update $l $script:r100.OutDir
+        $r.Updated | Should -BeFalse
+        $r.Reason | Should -Match 'Update check failed'
+    }
+    It 'removes a stale launcher.new that is not newer than the running launcher' {
+        $l = New-Layout
+        Update $l $script:r100.OutDir -Launcher '0.0.0' -InstallLauncher | Out-Null
+        New-Item -ItemType Directory -Path $l.LauncherNew -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $l.LauncherNew 'verified') -Value '1.0.0' -Encoding ASCII
+        Update $l $script:r100.OutDir -Launcher '1.0.0' | Out-Null
+        Test-Path -LiteralPath $l.LauncherNew | Should -BeFalse
+    }
+    It 'keeps a launcher.new that is newer than the running launcher' {
+        $l = New-Layout
+        Update $l $script:r100.OutDir -Launcher '0.0.0' -InstallLauncher | Out-Null
+        New-Item -ItemType Directory -Path $l.LauncherNew -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $l.LauncherNew 'verified') -Value '1.5.0' -Encoding ASCII
+        Update $l $script:r100.OutDir -Launcher '1.0.0' | Out-Null
+        Test-Path -LiteralPath $l.LauncherNew | Should -BeTrue
+    }
+    It 'removes launcher.new after a direct launcher install' {
+        $l = New-Layout
+        New-Item -ItemType Directory -Path $l.LauncherNew -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $l.LauncherNew 'verified') -Value '9.0.0' -Encoding ASCII
+        $r = Update $l $script:r100.OutDir -Launcher '0.0.0' -InstallLauncher
+        $r.Updated | Should -BeTrue
+        Test-Path -LiteralPath $l.LauncherNew | Should -BeFalse
+    }
+    It 'still reports success when cleanup fails after the switch' {
+        $l = New-Layout
+        Update $l $script:r100.OutDir -Launcher '0.0.0' -InstallLauncher | Out-Null
+        Mock Remove-OldKitVersions -ModuleName KitUpdate { throw 'locked' }
+        $r = Update $l $script:r101.OutDir
+        $r.Updated | Should -BeTrue
+        $r.Reason | Should -Match 'cleanup warning: locked'
+        Get-CurrentKitVersion -Layout $l | Should -Be '1.0.1'
     }
     It 'keeps the current version when the source is unreachable' {
         $l = New-Layout
@@ -114,6 +166,18 @@ Describe 'Rollback and hold' {
         $u = Update $l $script:r101.OutDir
         $u.Updated | Should -BeFalse
         $u.Reason | Should -Match 'on hold'
+    }
+    It 'rolls back to the immediately previous of three versions' {
+        $l = New-Layout
+        Update $l $script:r100.OutDir -Launcher '0.0.0' -InstallLauncher | Out-Null
+        Update $l $script:r101.OutDir | Out-Null
+        Copy-Item -LiteralPath (Join-Path $l.Versions '1.0.1') -Destination (Join-Path $l.Versions '1.0.2') -Recurse
+        Set-CurrentKitVersion -Layout $l -Version '1.0.2'
+        @(Get-InstalledKitVersions -Layout $l) | Should -Be @('1.0.2', '1.0.1', '1.0.0')
+        $r = Invoke-KitRollback -Layout $l
+        $r.To | Should -Be '1.0.1'
+        Get-CurrentKitVersion -Layout $l | Should -Be '1.0.1'
+        Get-KitHold -Layout $l | Should -Be '1.0.2'
     }
     It 'clears the hold when a newer release installs' {
         $l = New-Layout
