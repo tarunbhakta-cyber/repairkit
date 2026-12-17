@@ -465,4 +465,123 @@ function Test-KitVersion {
     [pscustomobject]@{ Passed = $true; Detail = 'Self-test passed.' }
 }
 
-Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion
+function Save-LauncherUpdate {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Layout, [Parameter(Mandatory)][string]$VersionPath, [Parameter(Mandatory)]$Manifest, [Parameter(Mandatory)][string]$Destination)
+    $srcRoot = Join-Path $VersionPath 'launcher'
+    $tmp = "$Destination.tmp"
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    try {
+        foreach ($f in @($Manifest.launcher.files)) {
+            $rel = ([string]$f.path) -replace '/', '\'
+            $src = Join-Path $srcRoot $rel
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf) -or (Get-FileSha256 $src) -ne ([string]$f.sha256).ToLowerInvariant()) {
+                throw "A launcher file does not match the signed manifest: $($f.path)"
+            }
+            $dst = Join-Path $tmp $rel
+            New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst
+        }
+        if ($Destination -eq $Layout.LauncherNew) {
+            [IO.File]::WriteAllText((Join-Path $tmp 'verified'), [string]$Manifest.launcher.version, [Text.Encoding]::ASCII)
+        }
+        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
+        Rename-Item -LiteralPath $tmp -NewName (Split-Path -Leaf $Destination)
+    } catch {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
+function Invoke-KitUpdate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Layout,
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$PublicKeyXml,
+        [Parameter(Mandatory)][string]$LauncherVersion,
+        [switch]$InstallLauncher,
+        [int]$TimeoutSec = 10,
+        [int]$DownloadTimeoutSec = 300
+    )
+    $current = Get-CurrentKitVersion -Layout $Layout
+    $res = [pscustomobject]@{ Updated = $false; Version = $current; Reason = ''; LauncherStaged = $false }
+    $installedPath = $null
+    $switched = $false
+    $keepInstalled = $false
+    try {
+        $src = Get-ReleaseSource -Source $Source
+        $latest = Get-LatestRelease -Source $src -TimeoutSec $TimeoutSec
+        $installedV = [version]'0.0.0'
+        if ($current) { $installedV = [version]$current }
+        if ([version]$latest.Version -le $installedV) { $res.Reason = "RepairKit $current is up to date."; return $res }
+        $hold = Get-KitHold -Layout $Layout
+        if ($hold -and [version]$latest.Version -le [version]$hold) {
+            $res.Reason = "Release $($latest.Version) is on hold after a rollback; waiting for a newer release."
+            return $res
+        }
+        Clear-KitStaging -Layout $Layout
+        $mp = Join-Path $Layout.Staging 'manifest.json'
+        $sp = Join-Path $Layout.Staging 'manifest.sig'
+        Save-ReleaseAsset -From $latest.Manifest -To $mp -TimeoutSec $DownloadTimeoutSec
+        Save-ReleaseAsset -From $latest.Signature -To $sp -TimeoutSec $DownloadTimeoutSec
+        $checkLauncher = $LauncherVersion
+        if ($InstallLauncher) { $checkLauncher = '999.999.999' }
+        $check = Test-ReleaseManifest -ManifestPath $mp -SignaturePath $sp -PublicKeyXml $PublicKeyXml -InstalledVersion $current -LauncherVersion $checkLauncher
+        if (-not $check.Valid) { $res.Reason = "Update $($latest.Version) rejected: $($check.Reason)"; return $res }
+        $m = $check.Manifest
+        $newVersion = [string]$m.version
+        if ($newVersion -ne $latest.Version) { $res.Reason = "Update $($latest.Version) rejected: the signed manifest is for version $newVersion."; return $res }
+        $zp = Join-Path $Layout.Staging ([string]$m.zip.name)
+        Save-ReleaseAsset -From $latest.Zip -To $zp -TimeoutSec $DownloadTimeoutSec
+        $installedPath = Install-KitVersion -Layout $Layout -ZipPath $zp -Manifest $m
+        $test = Test-KitVersion -VersionPath $installedPath
+        if (-not $test.Passed) { $res.Reason = "Update $newVersion failed its self-test: $($test.Detail)"; return $res }
+        if ($InstallLauncher) {
+            Save-LauncherUpdate -Layout $Layout -VersionPath $installedPath -Manifest $m -Destination $Layout.Launcher
+        } elseif ([version][string]$m.launcher.version -gt [version]$LauncherVersion) {
+            Save-LauncherUpdate -Layout $Layout -VersionPath $installedPath -Manifest $m -Destination $Layout.LauncherNew
+            $res.LauncherStaged = $true
+        }
+        if ($check.LauncherTooOld) {
+            $keepInstalled = $true
+            $res.Reason = "RepairKit $newVersion needs a newer launcher. The launcher update is staged; restart RepairKit to finish updating."
+            return $res
+        }
+        Set-CurrentKitVersion -Layout $Layout -Version $newVersion
+        $switched = $true
+        Clear-KitHold -Layout $Layout
+        $keep = @($newVersion)
+        if ($current) { $keep += $current }
+        Remove-OldKitVersions -Layout $Layout -Keep $keep
+        $res.Updated = $true
+        $res.Version = $newVersion
+        if ($current) { $res.Reason = "Updated RepairKit $current -> $newVersion." } else { $res.Reason = "Installed RepairKit $newVersion." }
+        return $res
+    } catch {
+        $res.Reason = "Update check failed: $($_.Exception.Message)"
+        return $res
+    } finally {
+        if ($installedPath -and -not $switched -and -not $keepInstalled -and (Test-Path -LiteralPath $installedPath)) {
+            Remove-Item -LiteralPath $installedPath -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $Layout.Staging) { Remove-Item -LiteralPath $Layout.Staging -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-KitRollback {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Layout)
+    $cur = Get-CurrentKitVersion -Layout $Layout
+    $prev = $null
+    if ($cur) { $prev = @(Get-InstalledKitVersions -Layout $Layout) | Where-Object { [version]$_ -lt [version]$cur } | Select-Object -First 1 }
+    if (-not $prev) {
+        return [pscustomobject]@{ RolledBack = $false; From = $cur; To = $null; Reason = 'No earlier RepairKit version is kept on this stick.' }
+    }
+    Set-CurrentKitVersion -Layout $Layout -Version $prev
+    Set-KitHold -Layout $Layout -Version $cur
+    [pscustomobject]@{ RolledBack = $true; From = $cur; To = $prev; Reason = "Rolled back RepairKit $cur -> $prev. Version $cur will not be installed again; the next newer release will be." }
+}
+
+Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion, Save-LauncherUpdate, Invoke-KitUpdate, Invoke-KitRollback
