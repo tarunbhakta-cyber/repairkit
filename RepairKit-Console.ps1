@@ -28,7 +28,7 @@ $here = Split-Path -Parent $PSCommandPath
 $kitVersion = $null
 $versionFile = Join-Path $here 'VERSION'
 if (Test-Path -LiteralPath $versionFile) { $kitVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
-foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache', 'WindowsUpdate') {
+foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache', 'WindowsUpdate', 'Defender') {
     Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
 }
 if (-not $FixesPath) { $FixesPath = Join-Path $here 'fixes' }

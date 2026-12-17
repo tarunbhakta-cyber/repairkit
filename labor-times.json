@@ -18,6 +18,11 @@
       "Install display driver updates": 15,
       "Install driver updates": 20,
       "Install driver updates (second pass)": 10
+    },
+    "AV.Scan": {
+      "Update Defender definitions": 5,
+      "Quick scan": 15,
+      "Full scan": 30
     }
   }
 }
