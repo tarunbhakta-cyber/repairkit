@@ -99,5 +99,13 @@ Describe 'Resume task paths' {
             $Action.Arguments.Contains('-LaborTimesPath "E:\my cfg\labor-times.json"')
         }
     }
+    It 'keeps a trailing backslash from escaping the closing quote' {
+        Mock Register-ScheduledTask -ModuleName Session { }
+        $s = New-RepairSession -OutputRoot (Join-Path $TestDrive 'out z') -Ticket 'bs'
+        $s.OutputRoot = 'E:\'
+        Register-ResumeTask -Session $s -LauncherPath 'E:\RepairKit\RepairKit-Console.ps1'
+        Should -Invoke Register-ScheduledTask -ModuleName Session -Times 1 -Exactly -ParameterFilter {
+            $Action.Arguments.Contains('-OutputRoot "E:\."') -and -not $Action.Arguments.Contains('E:\"')
+        }
+    }
 }
-

@@ -23,7 +23,7 @@ $keyPath = Join-Path $here 'release-key.xml'
 $publicKey = $null
 if (Test-Path -LiteralPath $keyPath -PathType Leaf) { $publicKey = Get-Content -LiteralPath $keyPath -Raw }
 $ConsoleArgs = @($ConsoleArgs | Where-Object { $null -ne $_ })
-if ($NoLocalAcl -and $env:RK_TEST -ne '1') {
+if ($NoLocalAcl -and -not (Test-KitTestMode)) {
     Write-Host '-NoLocalAcl is only for tests and is not allowed here. The local RepairKit folder is always created with administrator-only permissions.' -ForegroundColor Red
     exit 1
 }

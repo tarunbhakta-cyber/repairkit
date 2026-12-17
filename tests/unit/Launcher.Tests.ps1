@@ -277,7 +277,8 @@ Describe 'Local root trust' {
         $planted = Join-Path $local 'kit\versions\1.0.0'
         New-Item -ItemType Directory -Path $planted -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $planted 'RepairKit-Console.ps1') -Value 'planted' -Encoding ASCII
-        Mock -ModuleName KitUpdate Test-KitLocalRootTrusted { $false }
+        $global:rkTrustCalls = 0
+        Mock -ModuleName KitUpdate Test-KitLocalRootTrusted { $global:rkTrustCalls++; $global:rkTrustCalls -gt 1 }
         Copy-KitToLocal -Layout $l -LocalRoot $local -NoAcl | Out-Null
         @(Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'planted-local.untrusted-*').Count | Should -Be 1
         $got = Get-Content -LiteralPath (Join-Path $local 'kit\versions\1.0.0\RepairKit-Console.ps1') -Raw
@@ -365,6 +366,25 @@ Describe 'Local copy needing a newer launcher' {
             $r.Text | Should -Match 'newer launcher'
             Test-Path -LiteralPath (Join-Path $local 'kit\launcher.new') | Should -BeFalse
         } finally { Clear-KitDeny $kit $rule }
+    }
+}
+
+Describe 'Test mode and atomic root create' {
+    It 'is off when RK_TEST=1 but the process is elevated' {
+        $env:RK_TEST = '1'
+        Mock -ModuleName KitUpdate Test-KitElevated { $true }
+        InModuleScope KitUpdate { Test-KitTestMode } | Should -BeFalse
+        { Initialize-KitLocalRoot -LocalRoot (Join-Path $TestDrive 'elev-root') -NoAcl } | Should -Throw '*test mode*'
+        Mock -ModuleName KitUpdate Test-KitElevated { $false }
+        InModuleScope KitUpdate { Test-KitTestMode } | Should -BeTrue
+    }
+    It 'throws instead of reusing a folder that already exists at the target' {
+        $p = Join-Path $TestDrive 'atomic-root'; New-Item -ItemType Directory -Path $p | Out-Null
+        { New-KitRootAtomic -Path $p } | Should -Throw
+        @(Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'atomic-root.new-*').Count | Should -Be 0
+        $q = Join-Path $TestDrive 'atomic-fresh'
+        New-KitRootAtomic -Path $q
+        Test-Path -LiteralPath $q | Should -BeTrue
     }
 }
 

@@ -93,7 +93,12 @@ function Register-ResumeTask {
     # The launcher chooses these paths, so the resumed console must get the same ones.
     foreach ($pair in @(@('OutputRoot', '-OutputRoot'), @('LaborTimesPath', '-LaborTimesPath'))) {
         $prop = $Session.PSObject.Properties[$pair[0]]
-        if ($prop -and $prop.Value) { $argument += " $($pair[1]) `"$($prop.Value)`"" }
+        if ($prop -and $prop.Value) {
+            $v = [string]$prop.Value
+            # A trailing backslash would escape the closing quote.
+            if ($v.EndsWith('\')) { $v += '.' }
+            $argument += " $($pair[1]) `"$v`""
+        }
     }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
     $trigger = New-ScheduledTaskTrigger -AtLogOn

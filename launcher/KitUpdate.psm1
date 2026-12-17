@@ -641,7 +641,12 @@ function New-KitFolderSecurity {
     $sec
 }
 
-function Test-KitTestMode { $env:RK_TEST -eq '1' }
+function Test-KitElevated {
+    ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Test mode loosens trust, so it is never honored in an elevated process (unelevated malware can set RK_TEST for the user).
+function Test-KitTestMode { ($env:RK_TEST -eq '1') -and -not (Test-KitElevated) }
 
 function Get-KitTrustedOwners {
     $t = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
@@ -680,11 +685,26 @@ function Test-KitLocalRootTrusted {
     } catch { return $false }
 }
 
+function New-KitRootAtomic {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, $Security)
+    $tmp = "$Path.new-" + [guid]::NewGuid().ToString('N')
+    try {
+        if ($Security) { [void][IO.Directory]::CreateDirectory($tmp, $Security) } else { [void][IO.Directory]::CreateDirectory($tmp) }
+        # Move throws when $Path exists, so a folder planted in the gap is never reused.
+        [IO.Directory]::Move($tmp, $Path)
+    } catch {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
 function Initialize-KitLocalRoot {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$LocalRoot, [switch]$NoAcl)
     if ($NoAcl -and -not (Test-KitTestMode)) { throw 'Skipping the local folder permissions is only allowed in test mode.' }
-    if (-not (Test-KitLocalRootTrusted -Path $LocalRoot -CheckAcl:(-not $NoAcl))) {
+    $checkAcl = -not $NoAcl
+    if (-not (Test-KitLocalRootTrusted -Path $LocalRoot -CheckAcl:$checkAcl)) {
         $aside = "$LocalRoot.untrusted-" + (Get-Date -Format 'yyyyMMddHHmmss')
         [IO.Directory]::Move($LocalRoot, $aside)
         Write-Host "The existing folder $LocalRoot was not created by an administrator. It was renamed to $aside and a fresh one is used." -ForegroundColor Yellow
@@ -693,15 +713,17 @@ function Initialize-KitLocalRoot {
     try {
         $parent = Split-Path -Parent $LocalRoot
         if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-        if ($NoAcl) {
-            [void][IO.Directory]::CreateDirectory($LocalRoot)
-        } else {
+        $security = $null
+        if (-not $NoAcl) {
             $security = New-KitFolderSecurity
-            try { $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))) } catch { $security = New-KitFolderSecurity }
-            [void][IO.Directory]::CreateDirectory($LocalRoot, $security)
+            if (-not (Test-KitTestMode)) { $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))) }
         }
+        New-KitRootAtomic -Path $LocalRoot -Security $security
     } catch {
         throw "Could not create the RepairKit folder $LocalRoot on this PC: $($_.Exception.Message) Run RepairKit as administrator."
+    }
+    if (-not (Test-KitLocalRootTrusted -Path $LocalRoot -CheckAcl:$checkAcl)) {
+        throw "The new RepairKit folder $LocalRoot did not pass the safety check. Run RepairKit as administrator."
     }
 }
 
@@ -734,4 +756,4 @@ function Copy-KitToLocal {
     $local
 }
 
-Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion, Save-LauncherUpdate, Invoke-KitUpdate, Invoke-KitRollback, Read-KitSettings, New-KitFolderSecurity, Copy-KitToLocal, Test-KitLocalRootTrusted, Initialize-KitLocalRoot
+Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion, Save-LauncherUpdate, Invoke-KitUpdate, Invoke-KitRollback, Read-KitSettings, New-KitFolderSecurity, Copy-KitToLocal, Test-KitLocalRootTrusted, Initialize-KitLocalRoot, Test-KitTestMode, Test-KitElevated, New-KitRootAtomic
