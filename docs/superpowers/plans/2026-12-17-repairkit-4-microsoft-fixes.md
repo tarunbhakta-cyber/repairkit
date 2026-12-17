@@ -431,25 +431,25 @@ git commit -m "feat(wu): Windows Update Agent layer run in a timed child process
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\Common.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\WindowsUpdate.psm1') -Force
-    function R { param([string]$Id, [string]$Title, [string[]]$Cats = @('Security Updates'), [bool]$BrowseOnly = $false, [string]$DriverClass = '')
+    function Rec { param([string]$Id, [string]$Title, [string[]]$Cats = @('Security Updates'), [bool]$BrowseOnly = $false, [string]$DriverClass = '')
         [pscustomobject]@{ Id = $Id; Title = $Title; KBs = @(); Categories = $Cats; BrowseOnly = $BrowseOnly; IsDownloaded = $true; RebootBehavior = 0; DriverClass = $DriverClass } }
 }
 
 Describe 'Select-WuUpdates' {
     It 'drops previews, optional, feature updates and excluded ids' {
         $u = @(
-            (R 'cu' '2026-12 Cumulative Update for Windows 11'),
-            (R 'pv' '2026-12 Cumulative Update Preview for Windows 11'),
-            (R 'opt' 'Optional thing' -BrowseOnly $true),
-            (R 'fu' 'Windows 11, version 26H2 Feature update'),
-            (R 'up' 'Something' -Cats @('Upgrades')),
-            (R 'gone' 'Failed one')
+            (Rec 'cu' '2026-12 Cumulative Update for Windows 11'),
+            (Rec 'pv' '2026-12 Cumulative Update Preview for Windows 11'),
+            (Rec 'opt' 'Optional thing' -BrowseOnly $true),
+            (Rec 'fu' 'Windows 11, version 26H2 Feature update'),
+            (Rec 'up' 'Something' -Cats @('Upgrades')),
+            (Rec 'gone' 'Failed one')
         )
         @(Select-WuUpdates -Updates $u -Exclude @('gone')).Id | Should -Be @('cu')
         @(Select-WuUpdates -Updates $u -Exclude @('gone') -IncludeFeature).Id | Should -Be @('cu', 'fu', 'up')
     }
     It 'splits display drivers from the rest' {
-        $u = @((R 'net' 'Intel - Net' -DriverClass 'Net'), (R 'gpu' 'NVIDIA - Display' -DriverClass 'Display'))
+        $u = @((Rec 'net' 'Intel - Net' -DriverClass 'Net'), (Rec 'gpu' 'NVIDIA - Display' -DriverClass 'Display'))
         @(Select-WuUpdates -Updates $u -DriverFilter NonDisplay).Id | Should -Be @('net')
         @(Select-WuUpdates -Updates $u -DriverFilter Display).Id | Should -Be @('gpu')
         @(Select-WuUpdates -Updates $u).Count | Should -Be 2
@@ -474,7 +474,7 @@ Describe 'Invoke-WuRound' {
     BeforeEach { $script:d = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); New-Item -ItemType Directory $script:d | Out-Null }
 
     It 'installs the selected updates and asks for a restart when Windows needs one' {
-        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((R 'a' 'A'), (R 'p' 'A Preview')) }
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((Rec 'a' 'A'), (Rec 'p' 'A Preview')) }
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Install' } {
             [pscustomobject]@{ RebootRequired = $true; Results = @([pscustomobject]@{ Id = 'a'; Title = 'A'; ResultCode = 2; HResult = 0 }) } }
         $r = Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Windows'
@@ -490,7 +490,7 @@ Describe 'Invoke-WuRound' {
         Should -Invoke Invoke-WuaWorker -ModuleName WindowsUpdate -Times 0 -ParameterFilter { $Action -eq 'Install' }
     }
     It 'gives an update up after two failures and stops offering it' {
-        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((R 'bad' 'Bad update')) }
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((Rec 'bad' 'Bad update')) }
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Install' } {
             [pscustomobject]@{ RebootRequired = $false; Results = @([pscustomobject]@{ Id = 'bad'; Title = 'Bad update'; ResultCode = 4; HResult = -2145124318 }) } }
         { Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Windows' } | Should -Throw '*Bad update (0x80240022)*'
@@ -501,7 +501,7 @@ Describe 'Invoke-WuRound' {
         Should -Invoke Invoke-WuaWorker -ModuleName WindowsUpdate -Times 2 -ParameterFilter { $Action -eq 'Install' }
     }
     It 'passes the driver filter and type through' {
-        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((R 'gpu' 'GPU' -DriverClass 'Display'), (R 'net' 'Net' -DriverClass 'Net')) }
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((Rec 'gpu' 'GPU' -DriverClass 'Display'), (Rec 'net' 'Net' -DriverClass 'Net')) }
         Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Install' } {
             [pscustomobject]@{ RebootRequired = $false; Results = @([pscustomobject]@{ Id = 'net'; Title = 'Net'; ResultCode = 2; HResult = 0 }) } }
         Invoke-WuRound -SessionDirectory $script:d -Name 'Update.Drivers' -Type Driver -DriverFilter NonDisplay | Out-Null
@@ -531,7 +531,7 @@ Describe 'Test-WuComplete' {
     It 'fails and lists updates still pending or given up' {
         $s = Read-WuState -SessionDirectory $script:d -Name 'Update.Windows'; $s.givenUp = @('bad'); $s.titles['bad'] = 'Bad update'
         Save-WuState -SessionDirectory $script:d -Name 'Update.Windows' -State $s
-        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((R 'bad' 'Bad update'), (R 'new' 'New update')) }
+        Mock Invoke-WuaWorker -ModuleName WindowsUpdate -ParameterFilter { $Action -eq 'Search' } { @((Rec 'bad' 'Bad update'), (Rec 'new' 'New update')) }
         $v = Test-WuComplete -SessionDirectory $script:d -Name 'Update.Windows'
         $v.Passed | Should -BeFalse
         $v.Detail | Should -Match '1 still pending: New update'
@@ -752,7 +752,7 @@ BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\FixLibrary.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\WindowsUpdate.psm1') -Force
     $script:fix = Test-FixDefinition (& (Join-Path $PSScriptRoot '..\..\fixes\Update.Windows.ps1'))
-    function R { param([string]$Id, [string]$Title) [pscustomobject]@{ Id = $Id; Title = $Title; KBs = @(); Categories = @('Security Updates'); BrowseOnly = $false; IsDownloaded = $true; RebootBehavior = 0; DriverClass = '' } }
+    function Rec { param([string]$Id, [string]$Title) [pscustomobject]@{ Id = $Id; Title = $Title; KBs = @(); Categories = @('Security Updates'); BrowseOnly = $false; IsDownloaded = $true; RebootBehavior = 0; DriverClass = '' } }
 }
 
 Describe 'Update.Windows' {
@@ -768,7 +768,7 @@ Describe 'Update.Windows' {
         $script:fix.NeedsNet | Should -BeTrue; $script:fix.MayReboot | Should -BeTrue
     }
     It 'applies when updates are pending and lists them' {
-        Mock Invoke-WuaWorker { @((R 'a' '2026-12 Cumulative Update'), (R 'p' 'Something Preview')) }
+        Mock Invoke-WuaWorker { @((Rec 'a' '2026-12 Cumulative Update'), (Rec 'p' 'Something Preview')) }
         $d = & $script:fix.Detect $script:ctx
         $d.Applies | Should -BeTrue; $d.Why | Should -Match '1 Windows update\(s\) to install: 2026-12 Cumulative Update'
     }
@@ -927,7 +927,7 @@ BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\FixLibrary.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\WindowsUpdate.psm1') -Force
     $script:fix = Test-FixDefinition (& (Join-Path $PSScriptRoot '..\..\fixes\Update.Drivers.ps1'))
-    function R { param([string]$Id, [string]$Title, [string]$Class) [pscustomobject]@{ Id = $Id; Title = $Title; KBs = @(); Categories = @('Drivers'); BrowseOnly = $false; IsDownloaded = $true; RebootBehavior = 0; DriverClass = $Class } }
+    function Rec { param([string]$Id, [string]$Title, [string]$Class) [pscustomobject]@{ Id = $Id; Title = $Title; KBs = @(); Categories = @('Drivers'); BrowseOnly = $false; IsDownloaded = $true; RebootBehavior = 0; DriverClass = $Class } }
 }
 
 Describe 'Update.Drivers' {
@@ -941,7 +941,7 @@ Describe 'Update.Drivers' {
         $script:fix.Steps[2].ContainsKey('Confirm') | Should -BeFalse
     }
     It 'detects offered drivers and counts display ones' {
-        Mock Invoke-WuaWorker { @((R 'n' 'Intel - Net' 'Net'), (R 'g' 'NVIDIA - Display' 'Display')) }
+        Mock Invoke-WuaWorker { @((Rec 'n' 'Intel - Net' 'Net'), (Rec 'g' 'NVIDIA - Display' 'Display')) }
         $r = & $script:fix.Detect $script:ctx
         $r.Applies | Should -BeTrue; $r.Why | Should -Match '2 driver update\(s\)'; $r.Why | Should -Match '1 display'
         Should -Invoke Invoke-WuaWorker -ParameterFilter { $Type -eq 'Driver' }
@@ -951,13 +951,13 @@ Describe 'Update.Drivers' {
         (& $script:fix.Detect $script:ctx).Applies | Should -BeFalse
     }
     It 'offers the display step only when display drivers exist and the mode allows it' {
-        Mock Invoke-WuaWorker { @((R 'g' 'GPU' 'Display')) }
+        Mock Invoke-WuaWorker { @((Rec 'g' 'GPU' 'Display')) }
         (& $script:fix.Steps[0].When $script:ctx) | Should -BeTrue
         $script:ctx.Mode = 'NewPC'; $script:ctx.VendorSuppliedDisplay = $true
         (& $script:fix.Steps[0].When $script:ctx) | Should -BeFalse
         $script:ctx.VendorSuppliedDisplay = $false
         (& $script:fix.Steps[0].When $script:ctx) | Should -BeTrue
-        Mock Invoke-WuaWorker { @((R 'n' 'Net' 'Net')) }
+        Mock Invoke-WuaWorker { @((Rec 'n' 'Net' 'Net')) }
         (& $script:fix.Steps[0].When $script:ctx) | Should -BeFalse
     }
     It 'the display step allows display drivers for the rest of the run' {
