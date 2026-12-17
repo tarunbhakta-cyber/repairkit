@@ -24,8 +24,7 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) ('rk-tool-' + [guid]::NewGuid().ToS
 New-Item -ItemType Directory -Path $temp | Out-Null
 try {
     $file = Join-Path $temp $FileName
-    # Invoked inside the module so the download runs in ToolCache scope (same hop checks; also lets tests mock it).
-    $final = (Get-Module ToolCache).Invoke({ param($u, $h, $o, $t) Save-ToolDownload -Url $u -Hosts $h -OutFile $o -TimeoutSec $t }, @($Url, $Hosts, $file, $TimeoutSec))
+    $final = Save-ToolDownload -Url $Url -Hosts $Hosts -OutFile $file -TimeoutSec $TimeoutSec
     Write-Host "Downloaded from $final"
     if ($PSCmdlet.ParameterSetName -eq 'Signed') {
         $verify = [ordered]@{ type = 'authenticode'; publisher = $Publisher }
