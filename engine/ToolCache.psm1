@@ -264,13 +264,17 @@ function Import-KitToolModule {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Tool, [Parameter(Mandatory)][string]$ModuleName, [Parameter(Mandatory)][string]$Destination)
     if (-not (Get-TcProp $Tool 'Available') -or -not (Get-TcProp $Tool 'Path')) { throw "Tool $(Get-TcProp $Tool 'Id') is not available: $(Get-TcProp $Tool 'Reason')" }
-    if ($ModuleName -notmatch '^[A-Za-z0-9._-]+$') { throw "Bad module name '$ModuleName'." }
+    if ($ModuleName -notmatch '^[A-Za-z0-9._-]+$' -or $ModuleName -notmatch '[A-Za-z0-9]') { throw "Bad module name '$ModuleName'." }
     # Hash and extract the same bytes, so a file swapped after verification is never loaded.
     $bytes = [IO.File]::ReadAllBytes([string]$Tool.Path)
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
     if ($hash -ne ([string](Get-TcProp $Tool 'Sha256')).ToLowerInvariant()) { throw "The package for $($Tool.Id) changed since it was verified." }
     $target = Join-Path $Destination $ModuleName
+    # Never delete outside Destination: '.' and '..' resolve to Destination or its parent.
+    $destFull = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
+    $targetFull = [IO.Path]::GetFullPath($target).TrimEnd('\')
+    if (-not $targetFull.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) { throw "Bad module name '$ModuleName'." }
     if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
     New-Item -ItemType Directory -Path $target -Force | Out-Null
     $root = [IO.Path]::GetFullPath($target).TrimEnd('\') + '\'

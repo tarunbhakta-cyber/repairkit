@@ -62,4 +62,18 @@ Describe 'Import-KitToolModule' {
         $tool = New-FakeNupkg -Path (Join-Path $TestDrive 'nomani.nupkg') -Entries @{ 'Other.psm1' = '#' }
         { Import-KitToolModule -Tool $tool -ModuleName 'RkFakeModule' -Destination (Join-Path $TestDrive 'mods4') } | Should -Throw '*has no RkFakeModule.psd1*'
     }
+    It 'refuses dot-only module names without deleting anything beside Destination' {
+        $base = Join-Path $TestDrive 'mods6'
+        $dest = Join-Path $base 'dest'
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $base 'sibling') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $base 'keep.txt') -Value 'keep'
+        $tool = New-FakeNupkg -Path (Join-Path $TestDrive 'dots.nupkg') -Entries $script:good
+        foreach ($n in '..', '.') {
+            { Import-KitToolModule -Tool $tool -ModuleName $n -Destination $dest } | Should -Throw '*Bad module name*'
+        }
+        Test-Path -LiteralPath (Join-Path $base 'sibling') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $base 'keep.txt') | Should -BeTrue
+        Test-Path -LiteralPath $dest | Should -BeTrue
+    }
 }
