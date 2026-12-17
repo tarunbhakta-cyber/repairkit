@@ -158,6 +158,8 @@ function Select-WuUpdates {
         if ($isFeature -and -not $IncludeFeature) { continue }
         if (@($Exclude) -contains [string]$u.Id) { continue }
         if (([string]$u.DriverClass) -ieq 'Firmware') { continue }
+        # Firmware can also arrive under another class (or none): never install anything named like it.
+        if ($title -match '(?i)\b(firmware|BIOS|UEFI)\b') { continue }
         $isDisplay = ([string]$u.DriverClass) -eq 'Display'
         if ($DriverFilter -eq 'NonDisplay' -and $isDisplay) { continue }
         if ($DriverFilter -eq 'Display' -and -not $isDisplay) { continue }
@@ -173,7 +175,7 @@ function Get-WuStatePath {
 function Read-WuState {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][string]$Name)
-    $st = @{ attempts = @{}; titles = @{}; installed = @(); givenUp = @(); allowDisplay = $false; allowNonDisplay = $false; displayAsked = $false; nonDisplayAsked = $false; done = $false }
+    $st = @{ attempts = @{}; titles = @{}; installed = @(); givenUp = @(); allowDisplay = $false; allowNonDisplay = $false; displayAsked = $false; nonDisplayAsked = $false; done = $false; workerErrors = 0 }
     $p = Get-WuStatePath $SessionDirectory $Name
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $st }
     $doc = $null
@@ -191,6 +193,8 @@ function Read-WuState {
         $o = $doc.PSObject.Properties[$k]
         if ($o) { $st[$k] = [bool]$o.Value }
     }
+    $o = $doc.PSObject.Properties['workerErrors']
+    if ($o) { try { $st.workerErrors = [int]$o.Value } catch { $st.workerErrors = 0 } }
     $st
 }
 
@@ -201,6 +205,7 @@ function Save-WuState {
     $doc = [ordered]@{
         attempts = $State.attempts; titles = $State.titles; installed = @($State.installed); givenUp = @($State.givenUp)
         allowDisplay = [bool]$State.allowDisplay; allowNonDisplay = [bool]$State.allowNonDisplay; displayAsked = [bool]$State.displayAsked; nonDisplayAsked = [bool]$State.nonDisplayAsked; done = [bool]$State.done
+        workerErrors = [int]$State.workerErrors
     }
     [IO.File]::WriteAllText("$p.tmp", (ConvertTo-Json -InputObject $doc -Depth 5), (New-Object Text.UTF8Encoding $false))
     Move-Item -LiteralPath "$p.tmp" -Destination $p -Force
@@ -217,7 +222,20 @@ function Invoke-WuRound {
         [int]$InstallTimeoutSec = 7200
     )
     $state = Read-WuState -SessionDirectory $SessionDirectory -Name $Name
-    $found = @(Invoke-WuaWorker -Action Search -Type $Type)
+    # A hung or broken worker must not burn every remaining round at full timeout:
+    # after two worker failures in a row the run is marked done, so later rounds are skipped.
+    $workerFailed = {
+        $state.workerErrors = [int]$state.workerErrors + 1
+        if ($state.workerErrors -ge 2) { $state.done = $true }
+        Save-WuState -SessionDirectory $SessionDirectory -Name $Name -State $state
+    }
+    try {
+        $found = @(Invoke-WuaWorker -Action Search -Type $Type)
+    } catch {
+        & $workerFailed
+        throw
+    }
+    $state.workerErrors = 0
     $todo = @(Select-WuUpdates -Updates $found -IncludeFeature:$IncludeFeature -Exclude @($state.givenUp) -DriverFilter $DriverFilter)
     if ($todo.Count -eq 0) {
         $state.done = $true
@@ -225,7 +243,20 @@ function Invoke-WuRound {
         return @{ NeedsReboot = $false; Installed = 0 }
     }
     foreach ($u in $todo) { $state.titles[[string]$u.Id] = [string]$u.Title }
-    $r = Invoke-WuaWorker -Action Install -Type $Type -Ids @($todo | ForEach-Object { [string]$_.Id }) -TimeoutSec $InstallTimeoutSec
+    try {
+        $r = Invoke-WuaWorker -Action Install -Type $Type -Ids @($todo | ForEach-Object { [string]$_.Id }) -TimeoutSec $InstallTimeoutSec
+    } catch {
+        # Every update in the batch counts as one failed attempt, so a batch that keeps breaking the worker is given up.
+        foreach ($u in $todo) {
+            $id = [string]$u.Id
+            $n = 1
+            if ($state.attempts.ContainsKey($id)) { $n = [int]$state.attempts[$id] + 1 }
+            $state.attempts[$id] = $n
+            if ($n -ge 2 -and @($state.givenUp) -notcontains $id) { $state.givenUp = @($state.givenUp) + $id }
+        }
+        & $workerFailed
+        throw
+    }
     $ok = 0
     $failed = @()
     foreach ($x in @($r.Results)) {
@@ -276,7 +307,46 @@ function Test-WuComplete {
     if ($left.Count -gt 0) { $parts += "$($left.Count) still pending: $(@($left | ForEach-Object { $_.Title }) -join '; ')." }
     if ($missing.Count -gt 0) { $parts += "Not confirmed by update history: $($missing -join '; ')." }
     if ($given.Count -gt 0) { $parts += "Failed twice and skipped for this session: $($given -join '; ')." }
-    @{ Passed = (($left.Count -eq 0) -and ($missing.Count -eq 0) -and ($given.Count -eq 0)); Detail = ($parts -join ' ') }
+    # Customer-safe note for the report: what could not be installed and how much is still waiting.
+    $kind = 'Windows updates'
+    if ($Type -eq 'Driver') { $kind = 'Driver updates' }
+    $report = @()
+    if ($given.Count -gt 0) { $report += "$kind that could not be installed: $($given -join '; ')." }
+    if ($left.Count -gt 0) { $report += "$($left.Count) still pending." }
+    @{ Passed = (($left.Count -eq 0) -and ($missing.Count -eq 0) -and ($given.Count -eq 0)); Detail = ($parts -join ' '); Report = ($report -join ' ') }
+}
+
+# Conditions that make installing updates unsafe right now. A failing read never blocks.
+function Test-WuPrecondition {
+    [CmdletBinding()]
+    param([int]$MinBatteryPercent = 30, [int]$MinFreeGB = 10)
+    try {
+        foreach ($b in @(Get-CimInstance -ClassName Win32_Battery -ErrorAction Stop)) {
+            if ($null -eq $b) { continue }
+            $status = $b.PSObject.Properties['BatteryStatus']
+            $charge = $b.PSObject.Properties['EstimatedChargeRemaining']
+            if (-not $status -or -not $charge -or $null -eq $status.Value -or $null -eq $charge.Value) { continue }
+            # BatteryStatus 2 means on AC power.
+            if ([int]$status.Value -ne 2 -and [int]$charge.Value -le $MinBatteryPercent) {
+                return @{ Ok = $false; Reason = "Battery is at $([int]$charge.Value)%. Connect the charger before installing updates." }
+            }
+        }
+    } catch { }
+    try {
+        $drive = [string]$env:SystemDrive
+        if (-not $drive) { $drive = 'C:' }
+        $disk = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$drive'" -ErrorAction Stop) | Where-Object { $null -ne $_ } | Select-Object -First 1
+        if ($disk) {
+            $free = $disk.PSObject.Properties['FreeSpace']
+            if ($free -and $null -ne $free.Value) {
+                $gb = [double]$free.Value / 1GB
+                if ($gb -lt $MinFreeGB) {
+                    return @{ Ok = $false; Reason = ('Only {0} GB free on {1}. Updates need at least {2} GB.' -f [math]::Round($gb, 1), $drive, $MinFreeGB) }
+                }
+            }
+        }
+    } catch { }
+    @{ Ok = $true; Reason = '' }
 }
 
 function Get-WuPolicyNote {
@@ -295,4 +365,4 @@ function Get-WuPolicyNote {
     ''
 }
 
-Export-ModuleMember -Function ConvertTo-WuUpdateRecord, Find-WuUpdates, Install-WuUpdates, Get-WuHistory, Get-WuErrorText, Invoke-WuaWorker, Select-WuUpdates, Read-WuState, Save-WuState, Invoke-WuRound, Test-WuComplete, Get-WuPolicyNote
+Export-ModuleMember -Function ConvertTo-WuUpdateRecord, Find-WuUpdates, Install-WuUpdates, Get-WuHistory, Get-WuErrorText, Invoke-WuaWorker, Select-WuUpdates, Read-WuState, Save-WuState, Invoke-WuRound, Test-WuComplete, Test-WuPrecondition, Get-WuPolicyNote
