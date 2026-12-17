@@ -23,6 +23,11 @@
             Name = 'Install display driver updates'
             Confirm = $true
             When = { param($Ctx)
+                # Records that display drivers were considered (asked, or excluded by mode), so Verify
+                # only keeps them in scope while they are still pending.
+                $s = Read-WuState -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers'
+                $s.displayAsked = $true
+                Save-WuState -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers' -State $s
                 if ([string]$Ctx['Mode'] -eq 'NewPC' -and [bool]$Ctx['VendorSuppliedDisplay']) { return $false }
                 @(Select-WuUpdates -Updates @(Invoke-WuaWorker -Action Search -Type Driver) -DriverFilter Display).Count -gt 0
             }
@@ -36,6 +41,13 @@
         @{
             Name = 'Install driver updates'
             Confirm = $true
+            When = { param($Ctx)
+                # Records that non-display drivers were asked about; always offered.
+                $s = Read-WuState -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers'
+                $s.nonDisplayAsked = $true
+                Save-WuState -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers' -State $s
+                $true
+            }
             Run = { param($Ctx)
                 $s = Read-WuState -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers'
                 $s.allowNonDisplay = $true
@@ -59,11 +71,14 @@
     )
     Verify = { param($Ctx)
         $s = Read-WuState -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers'
+        # A kind is in scope while it is confirmed, or while it has not been asked yet.
+        $displayInScope = [bool]($s.allowDisplay -or -not $s.displayAsked)
+        $nonDisplayInScope = [bool]($s.allowNonDisplay -or -not $s.nonDisplayAsked)
         $f = 'NonDisplay'
-        if ($s.allowDisplay -and $s.allowNonDisplay) { $f = 'All' } elseif ($s.allowDisplay) { $f = 'Display' }
+        if ($displayInScope -and $nonDisplayInScope) { $f = 'All' } elseif ($displayInScope) { $f = 'Display' }
         $v = Test-WuComplete -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers' -Type Driver -DriverFilter $f
         $detail = [string]$v.Detail
-        if (-not $s.allowDisplay) { $detail = "$detail Display drivers were not included." }
+        if (-not $displayInScope) { $detail = "$detail Display drivers were not included." }
         @{ Passed = [bool]$v.Passed; Detail = $detail }
     }
 }

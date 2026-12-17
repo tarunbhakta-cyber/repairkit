@@ -51,6 +51,8 @@ Describe 'Update.Drivers' {
     It 'without the display step, other steps and Verify leave display drivers out' {
         Mock Invoke-WuRound { @{ NeedsReboot = $false; Installed = 1 } }
         Mock Test-WuComplete { @{ Passed = $true; Detail = 'ok' } }
+        $script:ctx.Mode = 'NewPC'; $script:ctx.VendorSuppliedDisplay = $true
+        & $script:fix.Steps[0].When $script:ctx | Out-Null
         & $script:fix.Steps[1].Run $script:ctx | Out-Null
         & $script:fix.Steps[2].Run $script:ctx | Out-Null
         Should -Invoke Invoke-WuRound -Times 2 -ParameterFilter { $DriverFilter -eq 'NonDisplay' }
@@ -85,8 +87,38 @@ Describe 'Update.Drivers' {
     }
     It 'Verify says display drivers were not included when they were not allowed' {
         Mock Test-WuComplete { @{ Passed = $true; Detail = 'ok' } }
+        $script:ctx.Mode = 'NewPC'; $script:ctx.VendorSuppliedDisplay = $true
+        & $script:fix.Steps[0].When $script:ctx | Out-Null
         $v = & $script:fix.Verify $script:ctx
         $v.Passed | Should -BeTrue
         $v.Detail | Should -Match 'Display drivers were not included\.'
+    }
+    It 'after only the display step, Verify keeps non-display drivers in scope' {
+        Mock Invoke-WuaWorker { @((Rec 'g' 'GPU' 'Display')) }
+        Mock Invoke-WuRound { @{ NeedsReboot = $false; Installed = 1 } }
+        Mock Test-WuComplete { @{ Passed = $true; Detail = 'ok' } }
+        (& $script:fix.Steps[0].When $script:ctx) | Should -BeTrue
+        & $script:fix.Steps[0].Run $script:ctx | Out-Null
+        (& $script:fix.Verify $script:ctx).Passed | Should -BeTrue
+        Should -Invoke Test-WuComplete -ParameterFilter { $DriverFilter -eq 'All' -and $Type -eq 'Driver' }
+    }
+    It 'Verify drops a declined display kind and keeps non-display, with a note' {
+        Mock Invoke-WuRound { @{ NeedsReboot = $false; Installed = 1 } }
+        Mock Test-WuComplete { @{ Passed = $true; Detail = 'ok' } }
+        $script:ctx.Mode = 'NewPC'; $script:ctx.VendorSuppliedDisplay = $true
+        (& $script:fix.Steps[0].When $script:ctx) | Should -BeFalse
+        & $script:fix.Steps[1].Run $script:ctx | Out-Null
+        $v = & $script:fix.Verify $script:ctx
+        $v.Detail | Should -Match 'Display drivers were not included'
+        Should -Invoke Test-WuComplete -ParameterFilter { $DriverFilter -eq 'NonDisplay' }
+    }
+    It 'the second step records that non-display drivers were asked and always returns true' {
+        (& $script:fix.Steps[1].When $script:ctx) | Should -BeTrue
+        (Read-WuState -SessionDirectory $script:d -Name 'Update.Drivers').nonDisplayAsked | Should -BeTrue
+    }
+    It 'the display step records that display was considered even when it returns false' {
+        $script:ctx.Mode = 'NewPC'; $script:ctx.VendorSuppliedDisplay = $true
+        (& $script:fix.Steps[0].When $script:ctx) | Should -BeFalse
+        (Read-WuState -SessionDirectory $script:d -Name 'Update.Drivers').displayAsked | Should -BeTrue
     }
 }

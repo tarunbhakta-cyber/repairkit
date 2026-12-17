@@ -36,11 +36,11 @@ Describe 'Session state' {
         $d = Join-Path $TestDrive 's1'; New-Item -ItemType Directory $d | Out-Null
         $s = Read-WuState -SessionDirectory $d -Name 'Update.Windows'
         $s.attempts.Count | Should -Be 0; @($s.installed).Count | Should -Be 0; $s.done | Should -BeFalse
-        $s.attempts['a'] = 1; $s.titles['a'] = 'A'; $s.installed = @('b'); $s.givenUp = @('c'); $s.done = $true; $s.allowDisplay = $true; $s.allowNonDisplay = $true
+        $s.attempts['a'] = 1; $s.titles['a'] = 'A'; $s.installed = @('b'); $s.givenUp = @('c'); $s.done = $true; $s.allowDisplay = $true; $s.allowNonDisplay = $true; $s.displayAsked = $true; $s.nonDisplayAsked = $true
         Save-WuState -SessionDirectory $d -Name 'Update.Windows' -State $s
         $t = Read-WuState -SessionDirectory $d -Name 'Update.Windows'
         $t.attempts['a'] | Should -Be 1; $t.titles['a'] | Should -Be 'A'; @($t.installed) | Should -Be @('b'); @($t.givenUp) | Should -Be @('c')
-        $t.done | Should -BeTrue; $t.allowDisplay | Should -BeTrue; $t.allowNonDisplay | Should -BeTrue
+        $t.done | Should -BeTrue; $t.allowDisplay | Should -BeTrue; $t.allowNonDisplay | Should -BeTrue; $t.displayAsked | Should -BeTrue; $t.nonDisplayAsked | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $d 'wu-Update.Windows.json') | Should -BeTrue
     }
     It 'keeps non-ASCII titles intact' {
