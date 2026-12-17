@@ -18,6 +18,15 @@ Describe 'Repair session' {
         @($r.Plan) | Should -Be @('A.One', 'B.Two')
         @($r.Results)[0].Status | Should -Be 'Fixed'
     }
+    It 'round-trips an optional ReportNote and loads results without one' {
+        $s = New-RepairSession -OutputRoot $TestDrive -Ticket 'note'
+        $s.Results = @([pscustomobject]@{ Id = 'A.One'; Status = 'Failed'; ReportNote = 'Two updates could not be installed.' }, [pscustomobject]@{ Id = 'B.Two'; Status = 'Fixed' })
+        Save-RepairSession -Session $s
+        $r = Read-RepairSession -Directory $s.Directory
+        @($r.Results)[0].ReportNote | Should -Be 'Two updates could not be installed.'
+        @($r.Results)[1].PSObject.Properties['ReportNote'] | Should -BeNullOrEmpty
+        @($r.Results)[1].Status | Should -Be 'Fixed'
+    }
     It 'finds the newest unfinished session' {
         $root = Join-Path $TestDrive 'unfinished'
         $done = New-RepairSession -OutputRoot $root -Ticket 'done'

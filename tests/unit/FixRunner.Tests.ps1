@@ -135,6 +135,49 @@ Describe 'Invoke-Fix' {
         $r.Steps[1].Status | Should -Be 'Declined'
         $script:ran.Count | Should -Be 0
     }
+    It 'finishes Skipped, not Failed, when every step that could run was declined' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'conditional'; When = { $false }; Run = { $script:ran.Add('c') } },
+            @{ Name = 'big one'; Confirm = $true; Run = { $script:ran.Add('big') } }
+        ) -Verify { @{ Passed = $false; Detail = 'no' } }
+        $ctx = New-Ctx; $ctx.Confirm = { param($m) $false }
+        $r = Invoke-Fix -Fix $fix -Context $ctx
+        $r.Status | Should -Be 'Skipped'
+        $r.Message | Should -Be 'Not approved by technician.'
+    }
+    It 'still fails when a step was declined but another ran without fixing it' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'big one'; Confirm = $true; Run = { $script:ran.Add('big') } },
+            @{ Name = 'plain'; Run = { $script:ran.Add('plain') } }
+        ) -Verify { @{ Passed = $false; Detail = 'still broken' } }
+        $ctx = New-Ctx; $ctx.Confirm = { param($m) $false }
+        $r = Invoke-Fix -Fix $fix -Context $ctx
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Be 'still broken'
+    }
+    It 'copies the last Verify Report to the result as ReportNote' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $false; Detail = 'd'; Report = 'Two updates could not be installed.' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.ReportNote | Should -Be 'Two updates could not be installed.'
+        $fix2 = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = 'd'; Report = 'Display driver updates were not installed.' } }
+        (Invoke-Fix -Fix $fix2 -Context (New-Ctx)).ReportNote | Should -Be 'Display driver updates were not installed.'
+    }
+    It 'adds no ReportNote when Verify has no Report or an empty one' {
+        foreach ($vb in @({ @{ Passed = $true; Detail = 'd' } }, { @{ Passed = $true; Detail = 'd'; Report = '' } }, { @{ Passed = $true; Detail = 'd'; Report = $null } })) {
+            $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify $vb
+            $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+            $r.Status | Should -Be 'Fixed'
+            $r.PSObject.Properties['ReportNote'] | Should -BeNullOrEmpty
+        }
+    }
+    It 'on resume after a reboot on the last step, keeps the failing Verify detail and its Report' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { $script:ran.Add('a') } }) -Verify { @{ Passed = $false; Detail = 'x'; Report = 'r' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx) -StartStep 1
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Match 'x'
+        $r.ReportNote | Should -Be 'r'
+        $script:ran.Count | Should -Be 0
+    }
     It 'treats a Detect that throws as Failed, never as Fixed' {
         $fix = New-Fix -Detect { throw 'wmi broken' } -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = '' } }
         $r = Invoke-Fix -Fix $fix -Context (New-Ctx)

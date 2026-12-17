@@ -41,6 +41,15 @@ function Invoke-Fix {
     }
     $steps = New-Object System.Collections.Generic.List[object]
     $steps_ = @($Fix.Steps)
+    $lastDetail = 'No step resolved the problem.'
+    # Customer-safe note from the last Verify (its optional 'Report' key); copied to the result as ReportNote.
+    $lastReport = ''
+    $readReport = {
+        param($Check)
+        $note = ''
+        if ($Check -is [hashtable] -and $Check.ContainsKey('Report') -and $null -ne $Check['Report']) { $note = ([string]$Check['Report']).Trim() }
+        $note
+    }
 
     # Ends the run: records the outcome, logs it and refreshes the customer report.
     $finish = {
@@ -49,6 +58,7 @@ function Invoke-Fix {
         $result.Message = $Message
         $result.Steps = $steps.ToArray()
         $result.FinishedAt = (Get-Date).ToString('o')
+        if ($lastReport) { $result | Add-Member -NotePropertyName ReportNote -NotePropertyValue $lastReport -Force }
         Invoke-ContextCallback $Context 'Log' @(@{ fix = $Fix.Id; event = 'finish'; status = $Status; message = $Message })
         if ($null -eq $Session) { Invoke-ContextCallback $Context 'OnReport' }
         $result
@@ -74,9 +84,12 @@ function Invoke-Fix {
         if ($StartStep -gt 0) {
             # Resume: if the fix is already in place, nothing needs to run. A throwing Verify fails the fix.
             $v = Get-CheckHashtable @(& $Fix.Verify $Context)
+            if ($null -ne $v) { $lastReport = & $readReport $v }
             if ($null -ne $v -and ($v.Passed -is [bool]) -and $v.Passed) {
                 return (& $finish 'Fixed' ([string]$v.Detail))
             }
+            # Keep the resume check's detail: after a reboot on the last step it is the only explanation.
+            if ($null -ne $v -and [string]$v.Detail) { $lastDetail = [string]$v.Detail }
         } else {
             $d = Get-CheckHashtable @(& $Fix.Detect $Context)
             if ($null -eq $d -or -not ($d.Applies -is [bool])) {
@@ -99,7 +112,6 @@ function Invoke-Fix {
         return (& $finish 'Failed' "Check failed: $($_.Exception.Message)")
     }
 
-    $lastDetail = 'No step resolved the problem.'
     for ($i = $StartStep; $i -lt $steps_.Count; $i++) {
         $step = $steps_[$i]
         $name = [string]$step.Name
@@ -176,15 +188,23 @@ function Invoke-Fix {
         try {
             $v = Get-CheckHashtable @(& $Fix.Verify $Context)
             if ($null -eq $v) {
+                $lastReport = ''
                 $lastDetail = 'Check failed: Verify returned an invalid result'
             } else {
+                $lastReport = & $readReport $v
                 $lastDetail = [string]$v.Detail
                 if (($v.Passed -is [bool]) -and $v.Passed) { return (& $finish 'Fixed' $lastDetail) }
             }
         } catch {
+            $lastReport = ''
             $lastDetail = "Verification error: $($_.Exception.Message)"
         }
     }
+    # Nothing ran because the technician declined every step that would have: that is not a failure.
+    $all = @(@($PriorSteps | Where-Object { $_ }) + $steps.ToArray())
+    $acted = @($all | Where-Object { $_.Status -in 'Completed', 'Failed', 'PendingReboot' }).Count
+    $declined = @($all | Where-Object { $_.Status -eq 'Declined' }).Count
+    if ($acted -eq 0 -and $declined -gt 0) { return (& $finish 'Skipped' 'Not approved by technician.') }
     & $finish 'Failed' $lastDetail
 }
 

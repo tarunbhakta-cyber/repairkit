@@ -111,6 +111,26 @@ Describe 'Customer report hardening' {
         $content | Should -Match 'Not performed - postponed until the hardware issue below is resolved'
         $content | Should -Not -Match 'Locked: hardware problem detected'
     }
+    It 'maps a fix the technician declined to a fixed phrase' {
+        $s = New-ReportSession
+        $s.Results += [pscustomobject]@{ Id = 'Drv.A'; Title = 'Drivers A'; Summary = 'A.'; Status = 'Skipped'; Message = 'Not approved by technician.'; Steps = @() }
+        $html = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $TestDrive -Final
+        $content = Get-Content -LiteralPath $html -Raw
+        $content | Should -Match 'Not performed - declined by technician'
+        $content | Should -Not -Match 'Not approved by technician'
+    }
+    It 'lists each fix ReportNote under Recommendations, prefixed by the fix title' {
+        $s = New-ReportSession
+        $s.Attention = @()
+        $s.Results += [pscustomobject]@{ Id = 'Update.Windows'; Title = 'Install Windows updates'; Summary = 'U.'; Status = 'Failed'; Message = 'm'; Steps = @()
+            ReportNote = 'Windows updates that could not be installed: KB1 <x>.' }
+        $html = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder $TestDrive -Final
+        $content = Get-Content -LiteralPath $html -Raw
+        $content | Should -Match '<h2>Recommendations</h2>'
+        $content | Should -Match 'Install Windows updates: Windows updates that could not be installed: KB1 &lt;x&gt;\.'
+        $txt = Get-Content -LiteralPath ([System.IO.Path]::ChangeExtension($html, '.txt')) -Raw
+        $txt | Should -Match ' - Install Windows updates: Windows updates that could not be installed: KB1 <x>\.'
+    }
     It 'uses case-sensitive labels for Labor and Total labor' {
         $html = Write-CustomerReport -Session (New-ReportSession) -LaborTable (New-Labor) -Folder $TestDrive -Final
         $content = Get-Content -LiteralPath $html -Raw
@@ -168,5 +188,32 @@ Describe 'Read-LaborTable validation' {
         try { Read-LaborTable -Path $p | Out-Null } catch { $err = $_.Exception.Message }
         $err | Should -Not -BeNullOrEmpty
         $err | Should -BeLike "*'$Key'*"
+    }
+}
+
+Describe 'Merge-LaborTable' {
+    It 'adds kit fix entries the shop table lacks and never overwrites a shop value' {
+        $shop = [pscustomobject]@{ chargeFailedAttempts = $true; scan = [pscustomobject]@{ Quick = 45 }
+            fixes = [pscustomobject]@{ 'WU.Repair' = [pscustomobject]@{ default = 99 } } }
+        $kit = [pscustomobject]@{ chargeFailedAttempts = $false; scan = [pscustomobject]@{ Quick = 30; Full = 60 }
+            fixes = [pscustomobject]@{ 'WU.Repair' = [pscustomobject]@{ default = 10; 'Reset update cache' = 15 }; 'Update.Windows' = [pscustomobject]@{ default = 20 } } }
+        $m = Merge-LaborTable -Shop $shop -Kit $kit
+        $m.chargeFailedAttempts | Should -BeTrue
+        $m.scan.Quick | Should -Be 45
+        $m.scan.PSObject.Properties['Full'] | Should -BeNullOrEmpty
+        $m.fixes.'WU.Repair'.default | Should -Be 99
+        $m.fixes.'WU.Repair'.PSObject.Properties['Reset update cache'] | Should -BeNullOrEmpty
+        $m.fixes.'Update.Windows'.default | Should -Be 20
+        $shop.fixes.PSObject.Properties['Update.Windows'] | Should -BeNullOrEmpty
+    }
+    It 'bills a new fix from the kit table when the shop table has no fixes at all' {
+        $m = Merge-LaborTable -Shop ([pscustomobject]@{ scan = [pscustomobject]@{ Quick = 30 } }) -Kit ([pscustomobject]@{ fixes = [pscustomobject]@{ 'Update.Drivers' = [pscustomobject]@{ default = 25 } } })
+        $r = [pscustomobject]@{ Id = 'Update.Drivers'; Steps = @([pscustomobject]@{ Name = 'Install driver updates'; Status = 'Completed' }) }
+        Get-FixLaborMinutes -Result $r -LaborTable $m | Should -Be 25
+    }
+    It 'returns the shop table unchanged when there is no kit table' {
+        $m = Merge-LaborTable -Shop (New-Labor) -Kit $null
+        $m.fixes.'Net.Reset'.default | Should -Be 20
+        $m.scan.Full | Should -Be 60
     }
 }

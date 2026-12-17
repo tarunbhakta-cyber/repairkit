@@ -28,6 +28,30 @@ function Read-LaborTable {
     $table
 }
 
+# Adds the kit's labor entries for fixes the shop table does not list yet (a stick made before the fix
+# existed would bill it 0 minutes). Shop values always win; a fix the shop lists keeps the shop's whole entry.
+function Merge-LaborTable {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Shop, $Kit)
+    $merged = [pscustomobject]@{}
+    foreach ($p in $Shop.PSObject.Properties) {
+        if ($p.Name -ne 'fixes') { $merged | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+    }
+    $fixes = [pscustomobject]@{}
+    $shopFixes = Get-PropValue $Shop 'fixes'
+    if ($null -ne $shopFixes) {
+        foreach ($f in $shopFixes.PSObject.Properties) { $fixes | Add-Member -NotePropertyName $f.Name -NotePropertyValue $f.Value }
+    }
+    $kitFixes = Get-PropValue $Kit 'fixes'
+    if ($null -ne $kitFixes) {
+        foreach ($f in $kitFixes.PSObject.Properties) {
+            if (-not $fixes.PSObject.Properties[$f.Name]) { $fixes | Add-Member -NotePropertyName $f.Name -NotePropertyValue $f.Value }
+        }
+    }
+    if ($null -ne $shopFixes -or $null -ne $kitFixes) { $merged | Add-Member -NotePropertyName 'fixes' -NotePropertyValue $fixes }
+    $merged
+}
+
 function Get-PropValue {
     param($Object, [string]$Name)
     if ($null -eq $Object) { return $null }
@@ -69,6 +93,7 @@ function Get-CustomerStatusText {
         'Skipped' {
             $m = [string](Get-PropValue $Result 'Message')
             if ($m -eq 'No internet connection.') { 'Not performed - no internet connection was available' }
+            elseif ($m -eq 'Not approved by technician.') { 'Not performed - declined by technician' }
             elseif ($m -like 'Locked:*') { 'Not performed - postponed until the hardware issue below is resolved' }
             else { 'Not performed - not needed at this time' }
         }
@@ -132,6 +157,11 @@ function Write-CustomerReport {
     foreach ($r in @($Session.Results | Where-Object { $_ -and $_.Status -eq 'Failed' })) {
         $attention.Add("$($r.Title): could not be completed. Further service is recommended.")
     }
+    # Follow-up notes a fix leaves for the customer (for example updates that could not be installed).
+    foreach ($r in @($Session.Results | Where-Object { $_ })) {
+        $note = ([string](Get-PropValue $r 'ReportNote')).Trim()
+        if ($note) { $attention.Add("$($r.Title): $note") }
+    }
 
     $stateText = 'Service in progress'
     if ($Final) { $stateText = 'Service completed' }
@@ -186,4 +216,4 @@ function Write-CustomerReport {
     $htmlPath
 }
 
-Export-ModuleMember -Function Read-LaborTable, Get-FixLaborMinutes, Format-Labor, Write-CustomerReport
+Export-ModuleMember -Function Read-LaborTable, Merge-LaborTable, Get-FixLaborMinutes, Format-Labor, Write-CustomerReport
