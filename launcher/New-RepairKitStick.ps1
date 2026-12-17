@@ -16,6 +16,11 @@ if (-not (Test-Path -LiteralPath $PublicKeyPath -PathType Leaf)) { throw "No rel
 $publicKey = Get-Content -LiteralPath $PublicKeyPath -Raw
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
 $layout = Get-KitLayout -Root $Target
+$pend = Get-PendingSessionVersion -OutputRoot $layout.Output
+if ($pend) {
+    Write-Host "The output folder on $Target holds an unfinished session ($($pend.Directory)). Finish or resume it before recreating the stick." -ForegroundColor Red
+    exit 1
+}
 foreach ($d in @($layout.Kit, $layout.Versions, $layout.Config, $layout.Cache, $layout.Tools, $layout.Output)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 
 $u = Invoke-KitUpdate -Layout $layout -Source $Source -PublicKeyXml $publicKey -LauncherVersion '0.0.0' -InstallLauncher

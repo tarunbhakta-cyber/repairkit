@@ -23,6 +23,10 @@ $keyPath = Join-Path $here 'release-key.xml'
 $publicKey = $null
 if (Test-Path -LiteralPath $keyPath -PathType Leaf) { $publicKey = Get-Content -LiteralPath $keyPath -Raw }
 $ConsoleArgs = @($ConsoleArgs | Where-Object { $null -ne $_ })
+if ($NoLocalAcl -and $env:RK_TEST -ne '1') {
+    Write-Host '-NoLocalAcl is only for tests and is not allowed here. The local RepairKit folder is always created with administrator-only permissions.' -ForegroundColor Red
+    exit 1
+}
 
 if ($Rollback) {
     if (-not (Test-KitWritable -Path $layout.Kit)) {
@@ -45,11 +49,13 @@ if ($Rollback) {
 
 $writable = Test-KitWritable -Path $layout.Kit
 $outputRoot = $layout.Output
+$runningLocal = $false
 if (-not $writable) {
     if ($CopyToLocal) {
         Write-Host "RepairKit is on read-only media. Copying it to $LocalRoot ..." -ForegroundColor Cyan
         $layout = Copy-KitToLocal -Layout $layout -LocalRoot $LocalRoot -NoAcl:$NoLocalAcl
         $writable = $true
+        $runningLocal = $true
         $outputRoot = $layout.Output
     } else {
         Initialize-KitLocalRoot -LocalRoot $LocalRoot -NoAcl:$NoLocalAcl
@@ -57,6 +63,8 @@ if (-not $writable) {
         Write-Host 'RepairKit is running from read-only media, so it cannot update itself here. Use -CopyToLocal to copy it to this PC and update.' -ForegroundColor Yellow
     }
 }
+$ci = [array]::IndexOf($ConsoleArgs, '-OutputRoot')
+if ($ci -ge 0 -and ($ci + 1) -lt $ConsoleArgs.Count) { $outputRoot = $ConsoleArgs[$ci + 1] }
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 
 $settings = Read-KitSettings -Layout $layout
@@ -85,7 +93,10 @@ if ($pending) {
     $color = 'Gray'
     if ($u.Updated) { $color = 'Green' }
     Write-Host $u.Reason -ForegroundColor $color
-    if ($u.LauncherStaged) { Write-Host 'A launcher update is ready. It takes effect the next time RepairKit starts.' -ForegroundColor Yellow }
+    if ($u.LauncherStaged -and -not $u.Updated -and $runningLocal) {
+        Write-Host 'This release needs a newer launcher than the one on the stick. Update the stick itself on a writable PC (run New-RepairKitStick.ps1 or start the stick there). The copy on this PC cannot switch launchers.' -ForegroundColor Yellow
+        Remove-Item -LiteralPath $layout.LauncherNew -Recurse -Force -ErrorAction SilentlyContinue
+    } elseif ($u.LauncherStaged) { Write-Host 'A launcher update is ready. It takes effect the next time RepairKit starts.' -ForegroundColor Yellow }
 }
 
 $run = Resolve-RunVersion -Layout $layout -OutputRoot $pendingRoot

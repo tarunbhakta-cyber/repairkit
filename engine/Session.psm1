@@ -2,7 +2,7 @@ Set-StrictMode -Version 2.0
 
 function New-RepairSession {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$OutputRoot, [string]$Ticket, [string]$KitVersion)
+    param([Parameter(Mandatory)][string]$OutputRoot, [string]$Ticket, [string]$KitVersion, [string]$LaborTimesPath)
     $safeTicket = 'NoTicket'
     if ($Ticket) { $safeTicket = ($Ticket -replace '[^\w\-]', '_') }
     $dir = Join-Path $OutputRoot ("{0}-{1}" -f $safeTicket, (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -15,6 +15,8 @@ function New-RepairSession {
         Ticket = $Ticket
         KitVersion = $KitVersion
         Directory = $dir
+        OutputRoot = $OutputRoot
+        LaborTimesPath = $LaborTimesPath
         Computer = $env:COMPUTERNAME
         ComputerModel = $model
         StartedAt = (Get-Date).ToString('o')
@@ -88,6 +90,11 @@ function Register-ResumeTask {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)][string]$LauncherPath)
     $argument = "-NoProfile -ExecutionPolicy Bypass -File `"$LauncherPath`" -Resume `"$($Session.Directory)`""
+    # The launcher chooses these paths, so the resumed console must get the same ones.
+    foreach ($pair in @(@('OutputRoot', '-OutputRoot'), @('LaborTimesPath', '-LaborTimesPath'))) {
+        $prop = $Session.PSObject.Properties[$pair[0]]
+        if ($prop -and $prop.Value) { $argument += " $($pair[1]) `"$($prop.Value)`"" }
+    }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     $principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Administrators' -RunLevel Highest

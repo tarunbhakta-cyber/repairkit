@@ -129,6 +129,7 @@ output\              session folders
 - **Roll back:** `RepairKit.cmd -Rollback` (from an elevated prompt). The rolled-back version is skipped until a newer release appears.
 - **Read-only media (ISO):** RepairKit runs as-is; `-CopyToLocal` copies it to `C:\ProgramData\RepairKit` and updates it there.
 - **Offline source:** any folder made by `dev\Build-Release.ps1` (a share or a master stick) works as `updateSource` in `config\settings.json`.
+- **Stick safety:** a writable FAT stick has no file permissions, so recreate a stick that was used on an infected PC with `launcher\New-RepairKitStick.ps1`; the signed-release checks protect downloads, not files already on the stick.
 
 ### Publishing (publisher's PC only)
 

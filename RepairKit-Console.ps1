@@ -29,6 +29,16 @@ foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safe
     Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
 }
 if (-not $FixesPath) { $FixesPath = Join-Path $here 'fixes' }
+if ($Resume) {
+    # A resumed session keeps the output and labor-time paths the launcher gave it, unless the caller passed others.
+    try {
+        $peek = Read-RepairSession -Directory $Resume
+        $p = $peek.PSObject.Properties['OutputRoot']
+        if (-not $PSBoundParameters.ContainsKey('OutputRoot') -and $p -and $p.Value) { $OutputRoot = [string]$p.Value }
+        $p = $peek.PSObject.Properties['LaborTimesPath']
+        if (-not $PSBoundParameters.ContainsKey('LaborTimesPath') -and $p -and $p.Value) { $LaborTimesPath = [string]$p.Value }
+    } catch { }
+}
 if (-not $OutputRoot) { $OutputRoot = Join-Path $here 'output' }
 if (-not $LaborTimesPath) { $LaborTimesPath = Join-Path $here 'labor-times.json' }
 
@@ -105,7 +115,7 @@ try {
             $selectedIds = @($session.Plan)
             $Resume = $session.Directory
         } else {
-            $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket -KitVersion $kitVersion
+            $session = New-RepairSession -OutputRoot $OutputRoot -Ticket $Ticket -KitVersion $kitVersion -LaborTimesPath $LaborTimesPath
             $session.ScanType = $Scan
             Save-RepairSession $session
         }

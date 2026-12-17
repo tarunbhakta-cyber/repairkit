@@ -1,4 +1,6 @@
 BeforeAll {
+    $script:oldRkTest = $env:RK_TEST
+    $env:RK_TEST = '1'
     Import-Module (Join-Path $PSScriptRoot '..\..\dev\ReleaseSigning.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..\..\launcher\KitUpdate.psm1') -Force
     . (Join-Path $PSScriptRoot '..\helpers\Release.TestHelpers.ps1')
@@ -141,7 +143,7 @@ Describe 'RepairKit.cmd starter' {
         Set-Content -LiteralPath (Join-Path $new 'marker-new.txt') -Value 'new' -Encoding ASCII
         Set-Content -LiteralPath (Join-Path $new 'verified') -Value '1.0.9' -Encoding ASCII
         $env:RK_TEST = '1'
-        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { Remove-Item Env:\RK_TEST }
+        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { $env:RK_TEST = '1' }
         $LASTEXITCODE | Should -Be 0
         $out | Should -Match 'Print\.Spooler'
         Test-Path -LiteralPath (Join-Path $s 'kit\launcher\marker-new.txt') | Should -BeTrue
@@ -155,7 +157,7 @@ Describe 'RepairKit.cmd starter' {
         New-Item -ItemType Directory -Path $new | Out-Null
         Set-Content -LiteralPath (Join-Path $new 'Start-RepairKit.ps1') -Value 'exit 9' -Encoding ASCII
         $env:RK_TEST = '1'
-        try { & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-Null } finally { Remove-Item Env:\RK_TEST }
+        try { & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-Null } finally { $env:RK_TEST = '1' }
         $LASTEXITCODE | Should -Be 0
         Test-Path -LiteralPath $new | Should -BeTrue
     }
@@ -164,7 +166,7 @@ Describe 'RepairKit.cmd starter' {
         $kit = Join-Path $s 'kit'
         Move-Item -LiteralPath (Join-Path $kit 'launcher') -Destination (Join-Path $kit 'launcher.old')
         $env:RK_TEST = '1'
-        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { Remove-Item Env:\RK_TEST }
+        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { $env:RK_TEST = '1' }
         $LASTEXITCODE | Should -Be 0
         $out | Should -Match 'Print\.Spooler'
         Test-Path -LiteralPath (Join-Path $kit 'launcher\Start-RepairKit.ps1') | Should -BeTrue
@@ -175,7 +177,7 @@ Describe 'RepairKit.cmd starter' {
         Move-Item -LiteralPath (Join-Path $kit 'launcher') -Destination (Join-Path $kit 'launcher.old')
         New-Item -ItemType Directory -Path (Join-Path $kit 'launcher') | Out-Null
         $env:RK_TEST = '1'
-        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { Remove-Item Env:\RK_TEST }
+        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { $env:RK_TEST = '1' }
         $LASTEXITCODE | Should -Be 0
         $out | Should -Match 'Print\.Spooler'
         Test-Path -LiteralPath (Join-Path $kit 'launcher\Start-RepairKit.ps1') | Should -BeTrue
@@ -185,7 +187,7 @@ Describe 'RepairKit.cmd starter' {
         $s = New-Stick 'cmd5'
         Remove-Item -LiteralPath (Join-Path $s 'kit\launcher') -Recurse -Force
         $env:RK_TEST = '1'
-        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { Remove-Item Env:\RK_TEST }
+        try { $out = & cmd.exe /c (Join-Path $s 'RepairKit.cmd') -NoUpdate -ListFixes 2>&1 | Out-String } finally { $env:RK_TEST = '1' }
         $LASTEXITCODE | Should -Be 1
         $out | Should -Match 'launcher is missing on this stick'
     }
@@ -293,3 +295,77 @@ Describe 'Local root trust' {
         Test-Path -LiteralPath ($f -replace 'RepairKit-Console.ps1$', '') | Should -BeTrue
     }
 }
+
+Describe 'Local root hardening' {
+    It 'refuses -NoLocalAcl outside test mode' {
+        $s = New-Stick 'noacl1'
+        $env:RK_TEST = $null
+        try { $r = Invoke-Launcher $s @('-NoLocalAcl', '-ListFixes') } finally { $env:RK_TEST = '1' }
+        $r.Code | Should -Be 1
+        $r.Text | Should -Match 'only for tests'
+    }
+    It 'does not trust the current user as owner outside test mode' {
+        $d = Join-Path $TestDrive 'me-owned'; New-Item -ItemType Directory -Path $d | Out-Null
+        Test-KitLocalRootTrusted -Path $d | Should -BeTrue
+        $env:RK_TEST = $null
+        try { Test-KitLocalRootTrusted -Path $d | Should -BeFalse } finally { $env:RK_TEST = '1' }
+    }
+    It 'reports a root with a junction below it as untrusted' {
+        $root = Join-Path $TestDrive 'deep-root'; $real = Join-Path $TestDrive 'deep-real'
+        New-Item -ItemType Directory -Path (Join-Path $root 'kit') -Force | Out-Null
+        New-Item -ItemType Directory -Path $real | Out-Null
+        $j = Join-Path $root 'kit\versions'
+        & cmd.exe /c mklink /J "$j" "$real" | Out-Null
+        try { Test-KitLocalRootTrusted -Path $root | Should -BeFalse } finally { & cmd.exe /c rmdir "$j" | Out-Null }
+    }
+    It 'throws for -NoAcl outside test mode' {
+        $env:RK_TEST = $null
+        try { { Initialize-KitLocalRoot -LocalRoot (Join-Path $TestDrive 'x-noacl') -NoAcl } | Should -Throw '*test mode*' } finally { $env:RK_TEST = '1' }
+    }
+    It 'refuses to recreate a stick that holds an unfinished session' {
+        $s = New-Stick 'pend-stick'
+        $d = Join-Path $s 'output\T-7'; New-Item -ItemType Directory -Path $d | Out-Null
+        '{"State":"Running","StartedAt":"2026-12-17T10:00:00","KitVersion":"1.0.0"}' | Set-Content -LiteralPath (Join-Path $d 'session.json') -Encoding ASCII
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:maker -Target $s -Source $script:r100.OutDir -PublicKeyPath $script:pub 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 1
+        $out | Should -Match 'unfinished session'
+    }
+    It 'uses a custom -OutputRoot for the pending-session check' {
+        $s = New-Stick 'custom-out'
+        Set-StickSource $s $script:r101.OutDir
+        $custom = Join-Path $TestDrive 'custom-out-root'
+        $d = Join-Path $custom 'T-6'; New-Item -ItemType Directory -Path $d -Force | Out-Null
+        '{"State":"Running","StartedAt":"2026-12-17T10:00:00","KitVersion":"1.0.0"}' | Set-Content -LiteralPath (Join-Path $d 'session.json') -Encoding ASCII
+        $r = Invoke-Launcher $s @('-ListFixes', '-OutputRoot', $custom)
+        $r.Text | Should -Match 'unfinished session'
+        (Get-Content -LiteralPath (Join-Path $s 'kit\current.txt') -Raw).Trim() | Should -Be '1.0.0'
+    }
+}
+
+Describe 'Local copy needing a newer launcher' {
+    BeforeAll {
+        function Set-KitDeny { param([string]$Kit)
+            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'CreateFiles, CreateDirectories, WriteData, AppendData, Delete, DeleteSubdirectoriesAndFiles', 'ContainerInherit, ObjectInherit', 'None', 'Deny')
+            $acl = Get-Acl -LiteralPath $Kit; $acl.AddAccessRule($rule); Set-Acl -LiteralPath $Kit -AclObject $acl
+            $rule }
+        function Clear-KitDeny { param([string]$Kit, $Rule)
+            $acl = Get-Acl -LiteralPath $Kit; [void]$acl.RemoveAccessRule($Rule); Set-Acl -LiteralPath $Kit -AclObject $acl }
+    }
+    It 'tells the tech to update the stick and removes the staged local launcher' {
+        $r2 = New-TestRelease -Version '1.0.1' -OutDir (Join-Path $TestDrive 'r-minl') -Key $script:key -MinLauncher '2.0.0' -LauncherVersion '2.0.0'
+        $s = New-Stick 'minl'
+        Set-StickSource $s $r2.OutDir
+        $kit = Join-Path $s 'kit'
+        $rule = Set-KitDeny $kit
+        try {
+            $local = Join-Path $TestDrive 'local-minl'
+            $r = Invoke-Launcher $s @('-LocalRoot', $local, '-CopyToLocal', '-NoLocalAcl', '-ListFixes')
+            $r.Code | Should -Be 0
+            $r.Text | Should -Match 'newer launcher'
+            Test-Path -LiteralPath (Join-Path $local 'kit\launcher.new') | Should -BeFalse
+        } finally { Clear-KitDeny $kit $rule }
+    }
+}
+
+AfterAll { $env:RK_TEST = $script:oldRkTest }

@@ -641,35 +641,74 @@ function New-KitFolderSecurity {
     $sec
 }
 
+function Test-KitTestMode { $env:RK_TEST -eq '1' }
+
+function Get-KitTrustedOwners {
+    $t = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    if (Test-KitTestMode) { $t += [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    $t
+}
+
 function Test-KitLocalRootTrusted {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
+    param([Parameter(Mandatory)][string]$Path, [switch]$CheckAcl)
     if (-not (Test-Path -LiteralPath $Path)) { return $true }
     try {
-        $item = Get-Item -LiteralPath $Path -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
-        $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', $me)
-        return ($trusted -contains $owner)
+        $trusted = @(Get-KitTrustedOwners)
+        $sidType = [System.Security.Principal.SecurityIdentifier]
+        $rootItem = Get-Item -LiteralPath $Path -Force
+        if ($CheckAcl) {
+            $rootAcl = Get-Acl -LiteralPath $rootItem.FullName
+            if (-not $rootAcl.AreAccessRulesProtected) { return $false }
+            $allowed = @('S-1-5-32-544', 'S-1-5-18')
+            if (Test-KitTestMode) { $allowed += [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+            foreach ($rule in $rootAcl.GetAccessRules($true, $true, $sidType)) {
+                if ($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Value) { return $false }
+            }
+        }
+        $stack = New-Object System.Collections.Stack
+        $stack.Push($rootItem)
+        while ($stack.Count -gt 0) {
+            $item = $stack.Pop()
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            if ($trusted -notcontains (Get-Acl -LiteralPath $item.FullName).GetOwner($sidType).Value) { return $false }
+            if ($item.PSIsContainer) {
+                foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force)) { $stack.Push($child) }
+            }
+        }
+        return $true
     } catch { return $false }
 }
 
 function Initialize-KitLocalRoot {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$LocalRoot, [switch]$NoAcl)
-    if (-not (Test-KitLocalRootTrusted -Path $LocalRoot)) {
+    if ($NoAcl -and -not (Test-KitTestMode)) { throw 'Skipping the local folder permissions is only allowed in test mode.' }
+    if (-not (Test-KitLocalRootTrusted -Path $LocalRoot -CheckAcl:(-not $NoAcl))) {
         $aside = "$LocalRoot.untrusted-" + (Get-Date -Format 'yyyyMMddHHmmss')
         [IO.Directory]::Move($LocalRoot, $aside)
         Write-Host "The existing folder $LocalRoot was not created by an administrator. It was renamed to $aside and a fresh one is used." -ForegroundColor Yellow
     }
-    New-Item -ItemType Directory -Path $LocalRoot -Force | Out-Null
-    if (-not $NoAcl) { Set-Acl -LiteralPath $LocalRoot -AclObject (New-KitFolderSecurity) }
+    if (Test-Path -LiteralPath $LocalRoot) { return }
+    try {
+        $parent = Split-Path -Parent $LocalRoot
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        if ($NoAcl) {
+            [void][IO.Directory]::CreateDirectory($LocalRoot)
+        } else {
+            $security = New-KitFolderSecurity
+            try { $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))) } catch { $security = New-KitFolderSecurity }
+            [void][IO.Directory]::CreateDirectory($LocalRoot, $security)
+        }
+    } catch {
+        throw "Could not create the RepairKit folder $LocalRoot on this PC: $($_.Exception.Message) Run RepairKit as administrator."
+    }
 }
 
 function Copy-KitToLocal {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Layout, [Parameter(Mandatory)][string]$LocalRoot, [switch]$NoAcl)
+    if ($NoAcl -and -not (Test-KitTestMode)) { throw 'Skipping the local folder permissions is only allowed in test mode.' }
     $run = Get-CurrentKitVersion -Layout $Layout
     if (-not $run) { throw 'There is no RepairKit version on the media to copy.' }
     Initialize-KitLocalRoot -LocalRoot $LocalRoot -NoAcl:$NoAcl

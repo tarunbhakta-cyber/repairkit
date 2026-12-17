@@ -82,3 +82,22 @@ Describe 'Resume task' {
         }
     }
 }
+
+Describe 'Resume task paths' {
+    It 'records the output and labor-times paths in session.json' {
+        $s = New-RepairSession -OutputRoot (Join-Path $TestDrive 'out x') -Ticket 'paths' -LaborTimesPath 'E:\cfg\labor-times.json'
+        $r = Read-RepairSession -Directory $s.Directory
+        $r.OutputRoot | Should -Be (Join-Path $TestDrive 'out x')
+        $r.LaborTimesPath | Should -Be 'E:\cfg\labor-times.json'
+    }
+    It 'puts both paths, quoted, on the resume task command line' {
+        Mock Register-ScheduledTask -ModuleName Session { }
+        $s = New-RepairSession -OutputRoot (Join-Path $TestDrive 'out y') -Ticket 'args' -LaborTimesPath 'E:\my cfg\labor-times.json'
+        Register-ResumeTask -Session $s -LauncherPath 'E:\RepairKit\RepairKit-Console.ps1'
+        Should -Invoke Register-ScheduledTask -ModuleName Session -Times 1 -Exactly -ParameterFilter {
+            $Action.Arguments.Contains('-OutputRoot "' + (Join-Path $TestDrive 'out y') + '"') -and
+            $Action.Arguments.Contains('-LaborTimesPath "E:\my cfg\labor-times.json"')
+        }
+    }
+}
+
