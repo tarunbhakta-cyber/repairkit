@@ -77,4 +77,64 @@ function Get-ToolEntry {
     $e
 }
 
-Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher
+function Send-ToolHttpRequest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$OutFile, [int]$TimeoutSec = 600)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $req = [Net.HttpWebRequest]::Create($Url)
+    $req.Method = 'GET'
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = 'RepairKit-ToolCache'
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $resp = $null
+    try {
+        try {
+            $resp = $req.GetResponse()
+        } catch [Net.WebException] {
+            if ($_.Exception.Response) { $resp = $_.Exception.Response } else { throw }
+        }
+        $code = [int]$resp.StatusCode
+        $location = $resp.Headers['Location']
+        if ($code -ge 200 -and $code -lt 300) {
+            $in = $resp.GetResponseStream()
+            $fs = [IO.File]::Create($OutFile)
+            try { $in.CopyTo($fs) } finally { $fs.Dispose(); $in.Dispose() }
+        }
+        [pscustomobject]@{ StatusCode = $code; Location = $location }
+    } finally {
+        if ($resp) { $resp.Close() }
+    }
+}
+
+function Save-ToolDownload {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][string[]]$Hosts,
+        [Parameter(Mandatory)][string]$OutFile,
+        [int]$TimeoutSec = 600,
+        [int]$MaxRedirects = 5
+    )
+    $current = $Url
+    try {
+        for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+            if (-not (Test-ToolHost -Url $current -Hosts $Hosts)) { throw "Download refused: $current is not https or its host is not allowed for this tool." }
+            $r = Send-ToolHttpRequest -Url $current -OutFile $OutFile -TimeoutSec $TimeoutSec
+            $code = [int]$r.StatusCode
+            if ($code -ge 200 -and $code -lt 300) { return $current }
+            if (@(301, 302, 303, 307, 308) -contains $code) {
+                if (-not $r.Location) { throw "Download refused: redirect from $current has no Location." }
+                $current = ([uri]::new([uri]$current, [string]$r.Location)).AbsoluteUri
+                continue
+            }
+            throw "Download refused: HTTP $code from $current."
+        }
+        throw "Download refused: too many redirects (more than $MaxRedirects)."
+    } catch {
+        if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
+Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher, Send-ToolHttpRequest, Save-ToolDownload
