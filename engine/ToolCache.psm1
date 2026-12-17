@@ -137,4 +137,127 @@ function Save-ToolDownload {
     }
 }
 
-Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher, Send-ToolHttpRequest, Save-ToolDownload
+function Test-ToolFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Entry, [Parameter(Mandatory)][string]$Path)
+    $res = [pscustomobject]@{ Ok = $false; Signer = $null; Sha256 = $null; Reason = '' }
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { $res.Reason = "The file is missing: $Path"; return $res }
+        $res.Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $v = Get-TcProp $Entry 'verify'
+        if ([string](Get-TcProp $v 'type') -eq 'sha256') {
+            if ($res.Sha256 -ne ([string](Get-TcProp $v 'sha256')).ToLowerInvariant()) { $res.Reason = 'The file does not match the pinned SHA-256.'; return $res }
+            $res.Ok = $true
+            return $res
+        }
+        $publisher = [string](Get-TcProp $v 'publisher')
+        $sig = Get-AuthenticodeSignature -FilePath $Path
+        $status = [string](Get-TcProp $sig 'Status')
+        $cert = Get-TcProp $sig 'SignerCertificate'
+        $subject = [string](Get-TcProp $cert 'Subject')
+        $res.Signer = $subject
+        if ($status -ne 'Valid') { $res.Reason = "The signature is not valid ($status)."; return $res }
+        if (-not (Test-ToolPublisher -Subject $subject -Publisher $publisher)) { $res.Reason = "The file is not signed by $publisher (signer: $subject)."; return $res }
+        $res.Ok = $true
+        $res
+    } catch {
+        $res.Reason = "Could not verify the file: $($_.Exception.Message)"
+        $res
+    }
+}
+
+function Get-ToolSidecar {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $p = "$Path.json"
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
+    try { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { $null }
+}
+
+function Test-ToolFresh {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Entry, [AllowNull()]$Sidecar, [datetime]$Now = (Get-Date).ToUniversalTime())
+    if ($null -eq $Sidecar) { return $false }
+    $want = [string](Get-TcProp $Entry 'version')
+    if ($want) { return ([string](Get-TcProp $Sidecar 'version') -eq $want) }
+    $at = [datetime]::MinValue
+    $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+    if (-not [datetime]::TryParse([string](Get-TcProp $Sidecar 'downloadedAt'), [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$at)) { return $false }
+    $age = $Now.ToUniversalTime() - $at
+    ($age.TotalHours -ge 0 -and $age.TotalHours -lt [double](Get-TcProp $Entry 'maxAgeHours'))
+}
+
+function Get-KitTool {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][string]$CacheRoot,
+        [string]$CatalogPath = (Join-Path $PSScriptRoot 'tool-catalog.json'),
+        [switch]$Offline,
+        [switch]$Force,
+        [int]$TimeoutSec = 600
+    )
+    $entry = Get-ToolEntry -Catalog (Read-ToolCatalog -Path $CatalogPath) -Id $Id
+    $dir = Join-Path $CacheRoot $Id
+    $path = Join-Path $dir ([string]$entry.fileName)
+    $res = [pscustomobject]@{ Id = $Id; Available = $false; Path = $null; Version = $null; Signer = $null; Sha256 = $null; Source = 'none'; Reason = '' }
+    $cachedOk = $false
+    $cachedSha = $null
+    $sidecar = $null
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $check = Test-ToolFile -Entry $entry -Path $path
+        if ($check.Ok) { $cachedOk = $true; $cachedSha = $check.Sha256; $sidecar = Get-ToolSidecar -Path $path } else { $res.Reason = "Cached copy rejected: $($check.Reason)" }
+    }
+    $useCache = {
+        param([string]$Why)
+        $res.Available = $true; $res.Path = $path; $res.Source = 'cache'; $res.Reason = $Why; $res.Sha256 = $cachedSha
+        $res.Version = [string](Get-TcProp $sidecar 'version'); $res.Signer = [string](Get-TcProp $sidecar 'signer')
+        $res
+    }
+    if ($cachedOk -and -not $Force -and (Test-ToolFresh -Entry $entry -Sidecar $sidecar)) { return (& $useCache '') }
+    if ($Offline) {
+        if ($cachedOk) { return (& $useCache 'Offline: using the cached copy, which may be out of date.') }
+        $res.Reason = (@($res.Reason, 'The tool is not available offline.') | Where-Object { $_ }) -join ' '
+        return $res
+    }
+    $stage = Join-Path $dir ('download-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        $tmp = Join-Path $stage ([string]$entry.fileName)
+        $finalUrl = Save-ToolDownload -Url ([string]$entry.url) -Hosts @($entry.hosts) -OutFile $tmp -TimeoutSec $TimeoutSec
+        $check = Test-ToolFile -Entry $entry -Path $tmp
+        if (-not $check.Ok) { throw "The download was rejected: $($check.Reason)" }
+        $version = [string](Get-TcProp $entry 'version')
+        if (-not $version -and [string]$entry.verify.type -eq 'authenticode') {
+            $pv = (Get-Item -LiteralPath $tmp).VersionInfo.ProductVersion
+            if ($pv) { $version = ([string]$pv).Trim() }
+        }
+        $sc = [ordered]@{
+            id = $Id; version = $(if ($version) { $version } else { $null }); sha256 = $check.Sha256; signer = $check.Signer
+            downloadedAt = (Get-Date).ToUniversalTime().ToString('o'); url = [string]$entry.url; finalUrl = $finalUrl
+        }
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+        [IO.File]::WriteAllText("$path.json", (ConvertTo-Json -InputObject $sc), [Text.Encoding]::ASCII)
+        $res.Available = $true; $res.Path = $path; $res.Source = 'download'; $res.Reason = ''
+        $res.Version = $sc.version; $res.Signer = $check.Signer; $res.Sha256 = $check.Sha256
+        return $res
+    } catch {
+        $why = $_.Exception.Message
+        if ($cachedOk) { return (& $useCache "Refresh failed, using the cached copy: $why") }
+        $res.Reason = $why
+        return $res
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Update-KitToolCache {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$CacheRoot, [string]$CatalogPath = (Join-Path $PSScriptRoot 'tool-catalog.json'), [switch]$Offline)
+    $catalog = Read-ToolCatalog -Path $CatalogPath
+    foreach ($t in @($catalog.tools)) {
+        Get-KitTool -Id ([string]$t.id) -CacheRoot $CacheRoot -CatalogPath $CatalogPath -Offline:$Offline
+    }
+}
+
+Export-ModuleMember -Function Read-ToolCatalog, Get-ToolEntry, Test-ToolHost, Test-ToolPublisher, Send-ToolHttpRequest, Save-ToolDownload, Test-ToolFile, Get-ToolSidecar, Test-ToolFresh, Get-KitTool, Update-KitToolCache
