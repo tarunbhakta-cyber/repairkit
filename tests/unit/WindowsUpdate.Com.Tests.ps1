@@ -13,14 +13,19 @@ BeforeAll {
         $u
     }
     function New-FakeWuSession {
-        param([object[]]$Updates = @(), [object[]]$History = @(), [int[]]$ResultCodes = @(), [bool]$Reboot = $false)
+        param([object[]]$Updates = @(), [object[]]$History = @(), [int[]]$ResultCodes = @(), [bool]$Reboot = $false, [int[]]$DownloadCodes = @(2, 2, 2, 2))
         $script:calls = @{ criteria = @(); downloaded = 0; installed = @() }
         $searcher = [pscustomobject]@{ U = $Updates; H = $History }
         $searcher | Add-Member ScriptMethod Search { param($c) $script:calls.criteria += $c; [pscustomobject]@{ Updates = $this.U } }
         $searcher | Add-Member ScriptMethod GetTotalHistoryCount { @($this.H).Count }
         $searcher | Add-Member ScriptMethod QueryHistory { param($start, $n) @($this.H)[$start..($start + $n - 1)] }
-        $downloader = [pscustomobject]@{ Updates = $null }
-        $downloader | Add-Member ScriptMethod Download { $script:calls.downloaded++ }
+        $downloader = [pscustomobject]@{ Updates = $null; Codes = $DownloadCodes }
+        $downloader | Add-Member ScriptMethod Download {
+            $script:calls.downloaded++
+            $dr = [pscustomobject]@{ Codes = $this.Codes }
+            $dr | Add-Member ScriptMethod GetUpdateResult { param($i) [pscustomobject]@{ ResultCode = $this.Codes[$i]; HResult = $(if ($this.Codes[$i] -eq 4) { -2145124318 } else { 0 }) } }
+            $dr
+        }
         $installer = [pscustomobject]@{ Updates = $null; Codes = $ResultCodes; Reboot = $Reboot }
         $installer | Add-Member ScriptMethod Install {
             $script:calls.installed = @($this.Updates | ForEach-Object { $_.Identity.UpdateID })
@@ -63,17 +68,53 @@ Describe 'Windows Update COM layer' {
         $r.Results[1].ResultCode | Should -Be 4
         $r.Results[1].HResult | Should -Be -2145124318
     }
+    It 'skips an update whose download fails: only the other is installed, and both are reported' {
+        $s = New-FakeWuSession -Updates @((New-FakeUpdate 'a' 'A' -Downloaded $false), (New-FakeUpdate 'b' 'B' -Downloaded $false)) -DownloadCodes @(4, 2) -ResultCodes @(2)
+        $r = Install-WuUpdates -WuSession $s -Type Software -Ids @('a', 'b') -NewCollection $script:list
+        $script:calls.installed | Should -Be @('b')
+        @($r.Results).Count | Should -Be 2
+        $r.Results[0].Id | Should -Be 'a'; $r.Results[0].ResultCode | Should -Be 4; $r.Results[0].HResult | Should -Be -2145124318
+        $r.Results[1].Id | Should -Be 'b'; $r.Results[1].ResultCode | Should -Be 2
+    }
+    It 'does not install anything when every download fails' {
+        $s = New-FakeWuSession -Updates @((New-FakeUpdate 'a' 'A' -Downloaded $false)) -DownloadCodes @(4) -ResultCodes @(2)
+        $r = Install-WuUpdates -WuSession $s -Type Software -Ids @('a') -NewCollection $script:list
+        $script:calls.installed | Should -Be @()
+        $r.RebootRequired | Should -BeFalse
+        $r.Results[0].ResultCode | Should -Be 4
+    }
     It 'returns no results when no requested id is offered' {
         $s = New-FakeWuSession -Updates @((New-FakeUpdate 'a' 'A'))
         $r = Install-WuUpdates -WuSession $s -Type Software -Ids @('zzz') -NewCollection $script:list
         @($r.Results).Count | Should -Be 0; $r.RebootRequired | Should -BeFalse
     }
-    It 'reads update history' {
+    It 'reads update history with UTC dates' {
         $h = @([pscustomobject]@{ Title = 'A'; UpdateIdentity = [pscustomobject]@{ UpdateID = 'a' }; ResultCode = 2; HResult = 0; Operation = 1; Date = [datetime]'2026-12-17T10:00:00' })
         $s = New-FakeWuSession -History $h
         $r = @(Get-WuHistory -WuSession $s -Count 50)
         $r.Count | Should -Be 1; $r[0].Id | Should -Be 'a'; $r[0].ResultCode | Should -Be 2
+        $r[0].Date | Should -Be '2026-12-17T10:00:00.0000000Z'
         @(Get-WuHistory -WuSession (New-FakeWuSession) -Count 50).Count | Should -Be 0
+    }
+    It 'skips a malformed history entry and keeps the rest' {
+        $good = [pscustomobject]@{ Title = 'G'; UpdateIdentity = [pscustomobject]@{ UpdateID = 'g' }; ResultCode = 2; HResult = 0; Operation = 1; Date = [datetime]'2026-12-17T10:00:00' }
+        $bad = [pscustomobject]@{ Title = 'B'; UpdateIdentity = [pscustomobject]@{ UpdateID = 'b' }; ResultCode = 2; HResult = 0; Operation = 'not-a-number'; Date = [datetime]'2026-12-17T10:00:00' }
+        $r = @(Get-WuHistory -WuSession (New-FakeWuSession -History @($bad, $good)) -Count 50)
+        $r.Count | Should -Be 1; $r[0].Id | Should -Be 'g'
+    }
+}
+
+Describe 'Get-WuErrorText' {
+    It 'uses the innermost COM HResult under a wrapper exception' {
+        $inner = New-Object Runtime.InteropServices.COMException 'inner', -2145107924
+        $outer = New-Object Management.Automation.MethodInvocationException 'outer', $inner
+        $rec = New-Object Management.Automation.ErrorRecord $outer, 'id', ([Management.Automation.ErrorCategory]::NotSpecified), $null
+        Get-WuErrorText -ErrorRecord $rec | Should -Be 'outer (0x8024402C)'
+    }
+    It 'uses the exception HResult when there is no inner exception' {
+        $ex = New-Object System.InvalidOperationException 'plain'
+        $rec = New-Object Management.Automation.ErrorRecord $ex, 'id', ([Management.Automation.ErrorCategory]::NotSpecified), $null
+        Get-WuErrorText -ErrorRecord $rec | Should -Match '^plain \(0x[0-9A-F]{8}\)$'
     }
 }
 

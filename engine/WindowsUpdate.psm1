@@ -46,19 +46,42 @@ function Install-WuUpdates {
         }
     }
     if ($picked.Count -eq 0) { return [pscustomobject]@{ RebootRequired = $false; Results = @() } }
+
+    # Result slots are keyed by index into $picked, so every outcome maps to the right update.
+    $slots = @{}
+    $ok = New-Object System.Collections.Generic.List[int]
+    $dr = $null
     if (@($picked | Where-Object { -not $_.IsDownloaded }).Count -gt 0) {
         $d = $WuSession.CreateUpdateDownloader()
         $d.Updates = $coll
-        [void]$d.Download()
+        $dr = $d.Download()
     }
-    $inst = $WuSession.CreateUpdateInstaller()
-    $inst.Updates = $coll
-    $r = $inst.Install()
-    $results = for ($i = 0; $i -lt $picked.Count; $i++) {
-        $ur = $r.GetUpdateResult($i)
-        [pscustomobject]@{ Id = [string]$picked[$i].Identity.UpdateID; Title = [string]$picked[$i].Title; ResultCode = [int]$ur.ResultCode; HResult = [int]$ur.HResult }
+    for ($i = 0; $i -lt $picked.Count; $i++) {
+        $u = $picked[$i]
+        if ($u.IsDownloaded) { $ok.Add($i); continue }
+        $dres = $dr.GetUpdateResult($i)
+        $code = 4; $hr = -2145124318
+        if ($null -ne $dres) { $code = [int]$dres.ResultCode; $hr = [int]$dres.HResult }
+        if ($code -eq 2 -or $code -eq 3) { $ok.Add($i) }
+        else { $slots[$i] = [pscustomobject]@{ Id = [string]$u.Identity.UpdateID; Title = [string]$u.Title; ResultCode = $code; HResult = $hr } }
     }
-    [pscustomobject]@{ RebootRequired = [bool]$r.RebootRequired; Results = @($results) }
+
+    $reboot = $false
+    if ($ok.Count -gt 0) {
+        $icoll = & $NewCollection
+        foreach ($i in $ok) { [void]$icoll.Add($picked[$i]) }
+        $inst = $WuSession.CreateUpdateInstaller()
+        $inst.Updates = $icoll
+        $r = $inst.Install()
+        $reboot = [bool]$r.RebootRequired
+        for ($j = 0; $j -lt $ok.Count; $j++) {
+            $idx = $ok[$j]
+            $ur = $r.GetUpdateResult($j)
+            $slots[$idx] = [pscustomobject]@{ Id = [string]$picked[$idx].Identity.UpdateID; Title = [string]$picked[$idx].Title; ResultCode = [int]$ur.ResultCode; HResult = [int]$ur.HResult }
+        }
+    }
+    $results = @(for ($i = 0; $i -lt $picked.Count; $i++) { if ($slots.ContainsKey($i)) { $slots[$i] } })
+    [pscustomobject]@{ RebootRequired = $reboot; Results = $results }
 }
 
 function Get-WuHistory {
@@ -69,12 +92,28 @@ function Get-WuHistory {
     if ($n -le 0) { return }
     foreach ($h in @($searcher.QueryHistory(0, $n))) {
         if ($null -eq $h) { continue }
-        $date = ''
-        try { $date = ([datetime]$h.Date).ToUniversalTime().ToString('o') } catch { $date = '' }
-        [pscustomobject]@{ Id = [string]$h.UpdateIdentity.UpdateID; Title = [string]$h.Title; ResultCode = [int]$h.ResultCode; HResult = [int]$h.HResult; Operation = [int]$h.Operation; Date = $date }
+        # One malformed entry must not lose the rest of the history.
+        try {
+            $date = ''
+            try { $date = [datetime]::SpecifyKind([datetime]$h.Date, [DateTimeKind]::Utc).ToString('o') } catch { $date = '' }
+            $rec = [pscustomobject]@{ Id = [string]$h.UpdateIdentity.UpdateID; Title = [string]$h.Title; ResultCode = [int]$h.ResultCode; HResult = [int]$h.HResult; Operation = [int]$h.Operation; Date = $date }
+        } catch { continue }
+        $rec
     }
 }
 
+function Get-WuErrorText {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$ErrorRecord)
+    $ex = $ErrorRecord.Exception
+    # COM failures arrive wrapped (MethodInvocationException over COMException); the real code is innermost.
+    $hr = [int]$ex.HResult
+    $inner = $ex.InnerException
+    while ($null -ne $inner) { $hr = [int]$inner.HResult; $inner = $inner.InnerException }
+    '{0} (0x{1:X8})' -f $ex.Message, $hr
+}
+
+# Callers must wrap the result in @(): a single record or empty data is unrolled by the pipeline.
 function Invoke-WuaWorker {
     [CmdletBinding()]
     param(
@@ -91,7 +130,8 @@ function Invoke-WuaWorker {
         $out = Join-Path $dir 'out.json'
         [IO.File]::WriteAllText($in, (ConvertTo-Json -InputObject @{ ids = @($Ids) } -Compress), [Text.Encoding]::ASCII)
         $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $WorkerPath, '-Action', $Action, '-Type', $Type, '-InFile', $in, '-OutFile', $out)
-        $r = Invoke-Tool -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $argList -TimeoutSec $TimeoutSec
+        $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $r = Invoke-Tool -FilePath $ps -ArgumentList $argList -TimeoutSec $TimeoutSec
         if ($r.TimedOut) { throw "Windows Update did not answer within $([int][Math]::Ceiling($TimeoutSec / 60)) minute(s) ($Action)." }
         if (-not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "The Windows Update worker failed ($Action, exit $($r.ExitCode)): $(([string]$r.Output).Trim())" }
         $doc = [IO.File]::ReadAllText($out, [Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -102,4 +142,4 @@ function Invoke-WuaWorker {
     }
 }
 
-Export-ModuleMember -Function ConvertTo-WuUpdateRecord, Find-WuUpdates, Install-WuUpdates, Get-WuHistory, Invoke-WuaWorker
+Export-ModuleMember -Function ConvertTo-WuUpdateRecord, Find-WuUpdates, Install-WuUpdates, Get-WuHistory, Get-WuErrorText, Invoke-WuaWorker

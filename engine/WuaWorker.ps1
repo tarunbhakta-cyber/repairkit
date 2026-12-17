@@ -26,6 +26,6 @@ try {
     else { $data = @(Get-WuHistory -WuSession $s -Count $HistoryCount) }
     $res = [ordered]@{ ok = $true; data = $data }
 } catch {
-    $res = [ordered]@{ ok = $false; error = ('{0} (0x{1:X8})' -f $_.Exception.Message, $_.Exception.HResult) }
+    $res = [ordered]@{ ok = $false; error = (Get-WuErrorText -ErrorRecord $_) }
 }
 [IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $res -Depth 6), (New-Object Text.UTF8Encoding $false))
