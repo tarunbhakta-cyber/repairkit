@@ -10,6 +10,9 @@ Describe 'Update.Drivers' {
     BeforeEach {
         $script:d = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); New-Item -ItemType Directory $script:d | Out-Null
         $script:ctx = @{ SessionDirectory = $script:d; TestInternet = { $true }; Mode = 'Repair' }
+        # Never reach the real Windows Update or registry from a test.
+        Mock Get-WuPolicyNote { '' }
+        Mock Invoke-WuaWorker { @() }
     }
     It 'has the display step first, both confirmed, then an unconfirmed second pass' {
         @($script:fix.Steps).Name | Should -Be @('Install display driver updates', 'Install driver updates', 'Install driver updates (second pass)')
@@ -111,6 +114,42 @@ Describe 'Update.Drivers' {
         $v = & $script:fix.Verify $script:ctx
         $v.Detail | Should -Match 'Display drivers were not included'
         Should -Invoke Test-WuComplete -ParameterFilter { $DriverFilter -eq 'NonDisplay' }
+    }
+    It 'Detect names the policy when the search fails, and adds it to Why' {
+        Mock Get-WuPolicyNote { 'Windows Update is managed by a policy.' }
+        Mock Invoke-WuaWorker { throw 'Windows Update error (Search): blocked (0x8024002E)' }
+        { & $script:fix.Detect $script:ctx } | Should -Throw '*blocked (0x8024002E) Windows Update is managed by a policy.'
+        Mock Invoke-WuaWorker { @() }
+        (& $script:fix.Detect $script:ctx).Why | Should -Match 'No driver updates.*managed by a policy'
+        Mock Invoke-WuaWorker { @((Rec 'n' 'Intel - Net' 'Net')) }
+        (& $script:fix.Detect $script:ctx).Why | Should -Match 'Intel - Net.*managed by a policy'
+    }
+    It 'Precheck uses the shared update precondition' {
+        Mock Test-WuPrecondition { @{ Ok = $false; Reason = 'Only 4 GB free on C:. Updates need at least 10 GB.' } }
+        (& $script:fix.Precheck $script:ctx).Reason | Should -Match 'Only 4 GB free'
+    }
+    It 'Verify does not search while the internet is down' {
+        Mock Test-WuComplete { throw 'should not search offline' }
+        $script:ctx.TestInternet = { $false }
+        $v = & $script:fix.Verify $script:ctx
+        $v.Passed | Should -BeFalse
+        $v.Detail | Should -Be 'No internet connection; updates could not be checked.'
+        Should -Invoke Test-WuComplete -Times 0
+    }
+    It 'Verify reports display driver updates left out, and carries the Test-WuComplete report' {
+        Mock Test-WuComplete { @{ Passed = $false; Detail = 'd'; Report = 'Driver updates that could not be installed: Net.' } }
+        Mock Invoke-WuaWorker { @((Rec 'g' 'NVIDIA - Display' 'Display')) }
+        $script:ctx.Mode = 'NewPC'; $script:ctx.VendorSuppliedDisplay = $true
+        & $script:fix.Steps[0].When $script:ctx | Out-Null
+        (& $script:fix.Verify $script:ctx).Report | Should -Be 'Driver updates that could not be installed: Net. Display driver updates were not installed.'
+    }
+    It 'Verify does not mention display drivers to the customer when none are waiting' {
+        Mock Test-WuComplete { @{ Passed = $true; Detail = 'ok'; Report = '' } }
+        Mock Invoke-WuaWorker { @((Rec 'n' 'Net' 'Net')) }
+        & $script:fix.Steps[0].When $script:ctx | Out-Null
+        $v = & $script:fix.Verify $script:ctx
+        $v.Report | Should -Be ''
+        $v.Detail | Should -Match 'Display drivers were not included'
     }
     It 'the second step records that non-display drivers were asked and always returns true' {
         (& $script:fix.Steps[1].When $script:ctx) | Should -BeTrue

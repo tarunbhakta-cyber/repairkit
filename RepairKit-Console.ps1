@@ -115,6 +115,11 @@ function Stop-Run {
 }
 
 $labor = Read-LaborTable -Path $LaborTimesPath
+# A stick made before a fix existed has no labor entry for it: take the kit's own entry for fixes the shop table lacks.
+$kitLaborPath = Join-Path $here 'labor-times.json'
+if ((Test-Path -LiteralPath $kitLaborPath -PathType Leaf) -and ([IO.Path]::GetFullPath($kitLaborPath) -ne [IO.Path]::GetFullPath($LaborTimesPath))) {
+    try { $labor = Merge-LaborTable -Shop $labor -Kit (Read-LaborTable -Path $kitLaborPath) } catch { }
+}
 if (-not $ReportFolder) { $ReportFolder = Get-UserDownloadsFolder -User (Get-InteractiveUser) }
 New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
 
@@ -184,13 +189,20 @@ try {
         $candidates = @(@($recommended) + @($Fix) | Where-Object { $_ } | Select-Object -Unique)
         $selectedIds = @()
         $knownCount = 0
+        # Detect needs the same basic context keys a run gives it (it reads TestInternet, Mode and so on).
+        $detectContext = @{
+            TestInternet = { Test-Internet }
+            Mode = 'Repair'
+            IncludeFeatureUpdates = $false
+            SessionDirectory = $session.Directory
+        }
         foreach ($id in $candidates) {
             $f = $library | Where-Object { $_.Id -eq $id } | Select-Object -First 1
             if (-not $f) { Write-Host "Unknown fix: $id" -ForegroundColor Red; continue }
             $knownCount++
             $why = ''
             try {
-                $d = @(& $f.Detect @{}) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+                $d = @(& $f.Detect $detectContext) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
                 if ($d -and $d.ContainsKey('Why')) { $why = [string]$d['Why'] }
             } catch { $why = "check failed: $($_.Exception.Message)" }
             if (Confirm-Tech ("Apply '{0}' (risk {1})? {2}" -f $f.Title, $f.Risk, $why)) { $selectedIds += $id }

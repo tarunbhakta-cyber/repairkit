@@ -12,12 +12,21 @@
         $displayAllowed = -not ([string]$Ctx['Mode'] -eq 'NewPC' -and [bool]$Ctx['VendorSuppliedDisplay'])
         $filter = 'NonDisplay'
         if ($displayAllowed) { $filter = 'All' }
-        $todo = @(Select-WuUpdates -Updates @(Invoke-WuaWorker -Action Search -Type Driver) -DriverFilter $filter)
-        if ($todo.Count -eq 0) { return @{ Applies = $false; Why = 'No driver updates are offered by Windows Update.' } }
+        $note = Get-WuPolicyNote
+        try {
+            $found = @(Invoke-WuaWorker -Action Search -Type Driver)
+        } catch {
+            # A blocked Windows Update often comes from a policy: say so instead of only the raw error.
+            $msg = (@($_.Exception.Message, $note) | Where-Object { $_ }) -join ' '
+            throw $msg
+        }
+        $todo = @(Select-WuUpdates -Updates $found -DriverFilter $filter)
+        if ($todo.Count -eq 0) { return @{ Applies = $false; Why = (@('No driver updates are offered by Windows Update.', $note) | Where-Object { $_ }) -join ' ' } }
         $display = @($todo | Where-Object { [string]$_.DriverClass -eq 'Display' }).Count
         $names = @($todo | ForEach-Object { $_.Title }) -join '; '
-        @{ Applies = $true; Why = "$($todo.Count) driver update(s) ($display display): $names" }
+        @{ Applies = $true; Why = (@("$($todo.Count) driver update(s) ($display display): $names", $note) | Where-Object { $_ }) -join ' ' }
     }
+    Precheck = { param($Ctx) Test-WuPrecondition }
     Steps = @(
         @{
             Name = 'Install display driver updates'
@@ -70,6 +79,7 @@
         }
     )
     Verify = { param($Ctx)
+        if (-not (& $Ctx.TestInternet)) { return @{ Passed = $false; Detail = 'No internet connection; updates could not be checked.' } }
         $s = Read-WuState -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers'
         # A kind is in scope while it is confirmed, or while it has not been asked yet.
         $displayInScope = [bool]($s.allowDisplay -or -not $s.displayAsked)
@@ -78,7 +88,15 @@
         if ($displayInScope -and $nonDisplayInScope) { $f = 'All' } elseif ($displayInScope) { $f = 'Display' }
         $v = Test-WuComplete -SessionDirectory $Ctx.SessionDirectory -Name 'Update.Drivers' -Type Driver -DriverFilter $f
         $detail = [string]$v.Detail
-        if (-not $displayInScope) { $detail = "$detail Display drivers were not included." }
-        @{ Passed = [bool]$v.Passed; Detail = $detail }
+        $report = @()
+        if ($v.ContainsKey('Report') -and [string]$v['Report']) { $report += [string]$v['Report'] }
+        if (-not $displayInScope) {
+            $detail = "$detail Display drivers were not included."
+            # Tell the customer only when display driver updates are actually waiting.
+            $pending = 1
+            try { $pending = @(Select-WuUpdates -Updates @(Invoke-WuaWorker -Action Search -Type Driver) -DriverFilter Display -Exclude @($s.givenUp)).Count } catch { $pending = 1 }
+            if ($pending -gt 0) { $report += 'Display driver updates were not installed.' }
+        }
+        @{ Passed = [bool]$v.Passed; Detail = $detail; Report = ($report -join ' ') }
     }
 }

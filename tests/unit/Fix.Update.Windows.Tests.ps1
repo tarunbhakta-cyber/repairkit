@@ -48,6 +48,30 @@ Describe 'Update.Windows' {
         Save-WuState -SessionDirectory $script:d -Name 'Update.Windows' -State $s
         (& $script:fix.Steps[1].When $script:ctx) | Should -BeFalse
     }
+    It 'Detect names the policy when the search fails' {
+        Mock Invoke-WuaWorker { throw 'Windows Update error (Search): access denied (0x80070005)' }
+        Mock Get-WuPolicyNote { 'Windows Update is managed by a policy.' }
+        { & $script:fix.Detect $script:ctx } | Should -Throw '*access denied (0x80070005) Windows Update is managed by a policy.'
+        Mock Get-WuPolicyNote { '' }
+        { & $script:fix.Detect $script:ctx } | Should -Throw 'Windows Update error (Search): access denied (0x80070005)'
+    }
+    It 'Precheck uses the shared update precondition' {
+        Mock Test-WuPrecondition { @{ Ok = $false; Reason = 'Battery is at 20%. Connect the charger before installing updates.' } }
+        $p = & $script:fix.Precheck $script:ctx
+        $p.Ok | Should -BeFalse; $p.Reason | Should -Match 'Battery is at 20%'
+    }
+    It 'Verify does not search while the internet is down' {
+        Mock Test-WuComplete { throw 'should not search offline' }
+        $script:ctx.TestInternet = { $false }
+        $v = & $script:fix.Verify $script:ctx
+        $v.Passed | Should -BeFalse
+        $v.Detail | Should -Be 'No internet connection; updates could not be checked.'
+        Should -Invoke Test-WuComplete -Times 0
+    }
+    It 'Verify passes the Report through' {
+        Mock Test-WuComplete { @{ Passed = $false; Detail = 'd'; Report = 'Windows updates that could not be installed: KB1.' } }
+        (& $script:fix.Verify $script:ctx).Report | Should -Be 'Windows updates that could not be installed: KB1.'
+    }
     It 'verifies through update history' {
         Mock Test-WuComplete { @{ Passed = $true; Detail = 'Installed 3 update(s).' } }
         (& $script:fix.Verify $script:ctx).Passed | Should -BeTrue
@@ -66,5 +90,11 @@ Describe 'Labor and console wiring' {
         $c | Should -Match "Mode = 'Repair'"
         $c | Should -Match 'IncludeFeatureUpdates = \$false'
         $c | Should -Match 'SessionStartedAt = '
+    }
+    It 'gives Detect a real context at the selection prompt and merges the kit labor table' {
+        $c = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\RepairKit-Console.ps1') -Raw
+        $c | Should -Not -Match 'Detect @\{\}'
+        $c | Should -Match '& \$f\.Detect \$detectContext'
+        $c | Should -Match 'Merge-LaborTable -Shop \$labor -Kit'
     }
 }

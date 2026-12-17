@@ -7,11 +7,17 @@
     MaxMinutes = 480
     Detect = { param($Ctx)
         $s = Get-DefenderState
-        if (-not $s.Available) { return @{ Applies = $false; Why = $s.Reason } }
+        # Not 'no problem found': the PC was not scanned. The Precheck skips the fix with the reason.
+        if (-not $s.Available) { return @{ Applies = $true; Why = $s.Reason } }
         $threats = @(Get-DefenderActiveThreats)
         $age = 'unknown'
         if ($null -ne $s.SignatureAgeHours) { $age = "$([int]$s.SignatureAgeHours) hour(s)" }
         @{ Applies = $true; Why = "Defender definitions are $age old; $($threats.Count) active threat(s)." }
+    }
+    Precheck = { param($Ctx)
+        $s = Get-DefenderState
+        if (-not $s.Available) { return @{ Ok = $false; Reason = [string]$s.Reason } }
+        @{ Ok = $true; Reason = '' }
     }
     Steps = @(
         @{ Name = 'Update Defender definitions'; Run = { param($Ctx)

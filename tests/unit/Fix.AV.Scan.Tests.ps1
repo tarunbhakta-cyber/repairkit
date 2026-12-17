@@ -21,10 +21,16 @@ Describe 'AV.Scan' {
         $script:ctx.Mode = 'NewPC'
         (& $script:fix.Steps[2].When $script:ctx) | Should -BeFalse
     }
-    It 'does not apply when Defender is not the active antivirus' {
+    It 'applies but is skipped by Precheck when Defender is not the active antivirus' {
         Mock Get-DefenderState { S -Available $false }
         $d = & $script:fix.Detect $script:ctx
-        $d.Applies | Should -BeFalse; $d.Why | Should -Match 'not the active antivirus'
+        $d.Applies | Should -BeTrue; $d.Why | Should -Match 'not the active antivirus'
+        $p = & $script:fix.Precheck $script:ctx
+        $p.Ok | Should -BeFalse; $p.Reason | Should -Match 'not the active antivirus'
+    }
+    It 'Precheck passes when Defender is the active antivirus' {
+        Mock Get-DefenderState { S }
+        (& $script:fix.Precheck $script:ctx).Ok | Should -BeTrue
     }
     It 'applies when Defender is active and reports the definitions age and threats' {
         Mock Get-DefenderState { S -Age 30 }
