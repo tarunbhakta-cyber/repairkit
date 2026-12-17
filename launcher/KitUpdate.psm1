@@ -305,4 +305,150 @@ function Test-ReleaseManifest {
     [pscustomobject]@{ Valid = $true; Reason = ''; Manifest = $m; LauncherTooOld = ([version][string]$m.minLauncher -gt [version]$LauncherVersion) }
 }
 
-Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest
+$script:UserAgent = 'RepairKit-Updater'
+
+function Enable-Tls12 {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
+
+function Get-ReleaseSource {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Source)
+    if ($Source -match '^github:([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$') {
+        return [pscustomobject]@{ Kind = 'GitHub'; Owner = $Matches[1]; Repo = $Matches[2]; Path = $null }
+    }
+    if ($Source -notmatch '^github:' -and (Test-Path -LiteralPath $Source -PathType Container)) {
+        return [pscustomobject]@{ Kind = 'Folder'; Owner = $null; Repo = $null; Path = (Resolve-Path -LiteralPath $Source).Path }
+    }
+    throw "Update source '$Source' is neither github:owner/repo nor an existing folder."
+}
+
+function Get-LatestRelease {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Source, [int]$TimeoutSec = 10)
+    if ($Source.Kind -eq 'Folder') {
+        $mp = Join-Path $Source.Path 'manifest.json'
+        if (-not (Test-Path -LiteralPath $mp -PathType Leaf)) { throw "No manifest.json in $($Source.Path)." }
+        $m = Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json
+        $ver = [string](Get-JsonProp $m 'version')
+        $zipName = [string](Get-JsonProp (Get-JsonProp $m 'zip') 'name')
+        if (-not (ConvertTo-KitVersion $ver) -or -not $zipName) { throw "The manifest in $($Source.Path) has no valid version or zip name." }
+        return [pscustomobject]@{ Version = $ver; Manifest = $mp; Signature = (Join-Path $Source.Path 'manifest.sig'); Zip = (Join-Path $Source.Path $zipName) }
+    }
+    Enable-Tls12
+    $headers = @{ 'User-Agent' = $script:UserAgent; 'Accept' = 'application/vnd.github+json' }
+    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($Source.Owner)/$($Source.Repo)/releases/latest" -Headers $headers -TimeoutSec $TimeoutSec -UseBasicParsing
+    $tag = [string](Get-JsonProp $rel 'tag_name')
+    $ver = $tag.TrimStart('v', 'V')
+    if (-not (ConvertTo-KitVersion $ver)) { throw "The latest release tag '$tag' is not a version." }
+    $urls = @{}
+    foreach ($name in @('manifest.json', 'manifest.sig', "repairkit-$ver.zip")) {
+        $asset = @(Get-JsonProp $rel 'assets') | Where-Object { [string](Get-JsonProp $_ 'name') -eq $name } | Select-Object -First 1
+        if (-not $asset) { throw "Release $tag has no $name." }
+        $urls[$name] = [string](Get-JsonProp $asset 'browser_download_url')
+    }
+    [pscustomobject]@{ Version = $ver; Manifest = $urls['manifest.json']; Signature = $urls['manifest.sig']; Zip = $urls["repairkit-$ver.zip"] }
+}
+
+function Save-ReleaseAsset {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To, [int]$TimeoutSec = 300)
+    if ($From -match '^https://') {
+        Enable-Tls12
+        Invoke-WebRequest -Uri $From -OutFile $To -UseBasicParsing -TimeoutSec $TimeoutSec -Headers @{ 'User-Agent' = $script:UserAgent }
+        return
+    }
+    if ($From -match '^[a-zA-Z][a-zA-Z0-9+.-]*://') { throw "Only https downloads are allowed: $From" }
+    Copy-Item -LiteralPath $From -Destination $To -Force
+}
+
+function Install-KitVersion {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Layout, [Parameter(Mandatory)][string]$ZipPath, [Parameter(Mandatory)]$Manifest)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ((Get-FileSha256 $ZipPath) -ne ([string]$Manifest.zip.sha256).ToLowerInvariant()) {
+        throw 'The download is damaged: the zip checksum does not match the signed manifest.'
+    }
+    $version = [string]$Manifest.version
+    New-Item -ItemType Directory -Path $Layout.Versions -Force | Out-Null
+    $final = Join-Path $Layout.Versions $version
+    $tmp = [IO.Path]::GetFullPath("$final.tmp")
+    foreach ($p in @($tmp, $final)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        [IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $tmp)
+        $expected = @{}
+        foreach ($f in @($Manifest.files)) { $expected[[string]$f.path] = ([string]$f.sha256).ToLowerInvariant() }
+        $problems = New-Object System.Collections.Generic.List[string]
+        $seen = @{}
+        foreach ($a in Get-ChildItem -LiteralPath $tmp -Recurse -File) {
+            $rel = $a.FullName.Substring($tmp.Length + 1) -replace '\\', '/'
+            $seen[$rel] = $true
+            if (-not $expected.ContainsKey($rel)) { $problems.Add("Unexpected file: $rel"); continue }
+            if ((Get-FileSha256 $a.FullName) -ne $expected[$rel]) { $problems.Add("Changed file: $rel") }
+        }
+        foreach ($k in $expected.Keys) { if (-not $seen.ContainsKey($k)) { $problems.Add("Missing file: $k") } }
+        if ($problems.Count -gt 0) {
+            throw ('The release files do not match the signed manifest. ' + (@($problems | Select-Object -First 3) -join '; '))
+        }
+        Rename-Item -LiteralPath $tmp -NewName (Split-Path -Leaf $final)
+    } catch {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+    $final
+}
+
+function Invoke-ChildProcess {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$FilePath, [string[]]$ArgumentList = @(), [int]$TimeoutSec = 120)
+    $quoted = foreach ($a in @($ArgumentList)) {
+        if ($a -eq '' -or $a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = (@($quoted) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEndAsync()
+    $err = $p.StandardError.ReadToEndAsync()
+    $done = $p.WaitForExit($TimeoutSec * 1000)
+    if (-not $done) {
+        try { $p.Kill() } catch { }
+        [void]$p.WaitForExit(5000)
+    } else {
+        $p.WaitForExit()
+    }
+    $text = ''
+    if ($out.Wait(5000)) { $text += $out.Result }
+    if ($err.Wait(5000)) { $text += $err.Result }
+    $code = -1
+    if ($done) { $code = $p.ExitCode }
+    [pscustomobject]@{ ExitCode = $code; Output = $text; TimedOut = (-not $done) }
+}
+
+function Test-KitVersion {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$VersionPath, [int]$TimeoutSec = 120)
+    $fail = { param($d) [pscustomobject]@{ Passed = $false; Detail = $d } }
+    $console = Join-Path $VersionPath 'RepairKit-Console.ps1'
+    if (-not (Test-Path -LiteralPath $console -PathType Leaf)) { return & $fail 'RepairKit-Console.ps1 is missing.' }
+    $root = [IO.Path]::GetFullPath($VersionPath).TrimEnd('\')
+    foreach ($f in Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extension -eq '.ps1' -or $_.Extension -eq '.psm1' }) {
+        $tokens = $null; $errs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
+        if ($errs -and @($errs).Count -gt 0) {
+            return & $fail ("Does not parse: {0}: {1}" -f $f.FullName.Substring($root.Length + 1), @($errs)[0].Message)
+        }
+    }
+    $r = Invoke-ChildProcess -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $console, '-ListFixes') -TimeoutSec $TimeoutSec
+    if ($r.TimedOut) { return & $fail "Listing fixes timed out after $TimeoutSec s." }
+    if ($r.ExitCode -ne 0) { return & $fail "Listing fixes exited with code $($r.ExitCode)." }
+    if ($r.Output -notmatch '(?m)^[A-Za-z]+\.[A-Za-z]+\s') { return & $fail 'The console listed no fixes.' }
+    [pscustomobject]@{ Passed = $true; Detail = 'Self-test passed.' }
+}
+
+Export-ModuleMember -Function Get-JsonProp, ConvertTo-KitVersion, Get-KitLayout, Get-InstalledKitVersions, Get-CurrentKitVersion, Set-CurrentKitVersion, Get-KitHold, Set-KitHold, Clear-KitHold, Test-KitWritable, Get-PendingSessionVersion, Resolve-RunVersion, Remove-OldKitVersions, Clear-KitStaging, Get-FileSha256, Test-ManifestSignature, Read-ReleaseManifest, Test-ReleaseManifest, Get-ReleaseSource, Get-LatestRelease, Save-ReleaseAsset, Install-KitVersion, Invoke-ChildProcess, Test-KitVersion
