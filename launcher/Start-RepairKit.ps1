@@ -61,12 +61,14 @@ New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 
 $settings = Read-KitSettings -Layout $layout
 $pending = Get-PendingSessionVersion -OutputRoot $outputRoot
+$pendingRoot = $outputRoot
 if (-not $writable) {
     # Read-only media: a session may have been started on the stick earlier, or on this PC. Use the newest.
     $stickPending = Get-PendingSessionVersion -OutputRoot $layout.Output
     if ($stickPending -and (-not $pending -or [string]::CompareOrdinal($stickPending.StartedAt, $pending.StartedAt) -gt 0)) {
         $pending = $stickPending
-        $outputRoot = $layout.Output
+        $pendingRoot = $layout.Output
+        Write-Host "The unfinished session is on read-only media and cannot be resumed there. Use -CopyToLocal or a writable stick to resume it. Running its version only." -ForegroundColor Yellow
     }
 }
 if ($pending) {
@@ -86,7 +88,7 @@ if ($pending) {
     if ($u.LauncherStaged) { Write-Host 'A launcher update is ready. It takes effect the next time RepairKit starts.' -ForegroundColor Yellow }
 }
 
-$run = Resolve-RunVersion -Layout $layout -OutputRoot $outputRoot
+$run = Resolve-RunVersion -Layout $layout -OutputRoot $pendingRoot
 if (-not $run.Version) {
     Write-Host 'No RepairKit version is installed here. Create the stick with launcher\New-RepairKitStick.ps1.' -ForegroundColor Red
     exit 1

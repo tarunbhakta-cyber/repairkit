@@ -238,8 +238,25 @@ Describe 'Start-RepairKit on read-only media: rollback and sessions' {
             $r.Text | Should -Match 'T-9'
         } finally { Clear-KitDeny $kit $rule }
     }
+    It 'runs the version of a pending session found on read-only media and keeps output on this PC' {
+        $s = New-Stick 'ro4'
+        Set-StickSource $s $script:r101.OutDir
+        Invoke-Launcher $s @('-ListFixes') | Out-Null
+        (Get-Content -LiteralPath (Join-Path $s 'kit\current.txt') -Raw).Trim() | Should -Be '1.0.1'
+        $d = Join-Path $s 'output\T-8'; New-Item -ItemType Directory -Path $d | Out-Null
+        '{"State":"Running","StartedAt":"2026-12-17T10:00:00","KitVersion":"1.0.0"}' | Set-Content -LiteralPath (Join-Path $d 'session.json') -Encoding ASCII
+        $kit = Join-Path $s 'kit'
+        $rule = Set-KitDeny $kit
+        try {
+            $local = Join-Path $TestDrive 'local4'
+            $r = Invoke-Launcher $s @('-LocalRoot', $local, '-NoLocalAcl', '-ListFixes')
+            $r.Code | Should -Be 0
+            $r.Text | Should -Match 'cannot be resumed there'
+            $r.Text | Should -Match 'Starting RepairKit 1\.0\.0 '
+            Test-Path -LiteralPath (Join-Path $local 'output') | Should -BeTrue
+        } finally { Clear-KitDeny $kit $rule }
+    }
 }
-
 Describe 'Local root trust' {
     It 'treats a missing or normal folder as trusted and a junction as untrusted' {
         Test-KitLocalRootTrusted -Path (Join-Path $TestDrive 'does-not-exist') | Should -BeTrue
