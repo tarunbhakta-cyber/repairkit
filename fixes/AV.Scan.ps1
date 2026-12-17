@@ -4,7 +4,7 @@
     Summary = 'Updated Microsoft Defender and scanned the PC for malware.'
     Area = 'Malware / drivers / printing'
     Risk = 'Low'
-    MaxMinutes = 450
+    MaxMinutes = 480
     Detect = { param($Ctx)
         $s = Get-DefenderState
         if (-not $s.Available) { return @{ Applies = $false; Why = $s.Reason } }

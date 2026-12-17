@@ -18,6 +18,10 @@ Describe 'Get-DefenderState' {
         $s.Available | Should -BeFalse; $s.Reason | Should -Match 'not the active antivirus'
         Mock Get-MpComputerStatus -ModuleName Defender { $o = New-Status; $o | Add-Member AMRunningMode 'Normal'; $o }
         (Get-DefenderState).Available | Should -BeTrue
+        Mock Get-MpComputerStatus -ModuleName Defender { $o = New-Status; $o | Add-Member AMRunningMode 'SxS Passive Mode'; $o }
+        (Get-DefenderState).Available | Should -BeFalse
+        Mock Get-MpComputerStatus -ModuleName Defender { $o = New-Status; $o | Add-Member AMRunningMode 'EDR Block Mode'; $o }
+        (Get-DefenderState).Available | Should -BeTrue
         Mock Get-MpComputerStatus -ModuleName Defender { New-Status }
         (Get-DefenderState).Available | Should -BeTrue
     }
