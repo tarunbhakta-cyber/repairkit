@@ -41,8 +41,10 @@ $commit = ([string](Invoke-Tool -FilePath 'git' -ArgumentList @('-C', $root, 're
 $assets = @($b.ManifestPath, $b.SignaturePath, $b.ZipPath)
 
 if (Get-Command gh -ErrorAction SilentlyContinue) {
-    $r = Invoke-Tool -FilePath 'gh' -ArgumentList (@('release', 'create', "v$version") + $assets + @('--repo', "$Owner/$Repo", '--target', $commit, '--title', "RepairKit $version", '--notes', "RepairKit $version")) -TimeoutSec 900
+    $r = Invoke-Tool -FilePath 'gh' -ArgumentList (@('release', 'create', "v$version") + $assets + @('--repo', "$Owner/$Repo", '--target', $commit, '--title', "RepairKit $version", '--notes', "RepairKit $version", '--draft')) -TimeoutSec 900
     if ($r.ExitCode -ne 0) { Write-Host "gh release create failed: $($r.Output)" -ForegroundColor Red; exit 1 }
+    $e = Invoke-Tool -FilePath 'gh' -ArgumentList @('release', 'edit', "v$version", '--repo', "$Owner/$Repo", '--draft=false') -TimeoutSec 120
+    if ($e.ExitCode -ne 0) { Write-Host "The draft release v$version was created but could not be published: $($e.Output)" -ForegroundColor Red; exit 1 }
     Write-Host ([string]$r.Output)
 } else {
     $token = $env:GITHUB_TOKEN

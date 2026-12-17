@@ -24,6 +24,13 @@ function Test-PublishPreconditions {
     [pscustomobject]@{ Ok = ($problems.Count -eq 0); Problems = @($problems) }
 }
 
+function Get-JsonProp {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($p) { $p.Value } else { $null }
+}
+
 function New-GitHubRelease {
     [CmdletBinding()]
     param(
@@ -35,16 +42,32 @@ function New-GitHubRelease {
         [Parameter(Mandatory)][string]$Token,
         [Parameter(Mandatory)][string[]]$Assets
     )
+    $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $headers = @{ 'Authorization' = "Bearer $Token"; 'Accept' = 'application/vnd.github+json'; 'User-Agent' = 'RepairKit-Publisher' }
-    $body = ConvertTo-Json -InputObject ([ordered]@{ tag_name = $Tag; target_commitish = $Commit; name = $Name; body = $Name; draft = $false; prerelease = $false })
-    $rel = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$Owner/$Repo/releases" -Headers $headers -Body $body -ContentType 'application/json' -TimeoutSec 60 -UseBasicParsing
-    $upload = ([string]$rel.upload_url) -replace '\{.*\}$', ''
-    foreach ($a in $Assets) {
-        $name = Split-Path -Leaf $a
-        Invoke-RestMethod -Method Post -Uri ($upload + '?name=' + [uri]::EscapeDataString($name)) -Headers $headers -InFile $a -ContentType 'application/octet-stream' -TimeoutSec 600 -UseBasicParsing | Out-Null
+    $base = "https://api.github.com/repos/$Owner/$Repo/releases"
+    # Create as a draft so a failed upload never leaves a half-published release.
+    $body = ConvertTo-Json -InputObject ([ordered]@{ tag_name = $Tag; target_commitish = $Commit; name = $Name; body = $Name; draft = $true; prerelease = $false })
+    $rel = Invoke-RestMethod -Method Post -Uri $base -Headers $headers -Body $body -ContentType 'application/json' -TimeoutSec 60 -UseBasicParsing
+    $id = Get-JsonProp $rel 'id'
+    $uploadUrl = [string](Get-JsonProp $rel 'upload_url')
+    if ($null -eq $id -or -not $uploadUrl) { throw 'GitHub did not return a release id and upload_url.' }
+    $relUrl = "$base/$id"
+    try {
+        $upload = $uploadUrl -replace '\{.*\}$', ''
+        foreach ($a in $Assets) {
+            $leaf = Split-Path -Leaf $a
+            Invoke-RestMethod -Method Post -Uri ($upload + '?name=' + [uri]::EscapeDataString($leaf)) -Headers $headers -InFile $a -ContentType 'application/octet-stream' -TimeoutSec 600 -UseBasicParsing | Out-Null
+        }
+        $pub = Invoke-RestMethod -Method Patch -Uri $relUrl -Headers $headers -Body (ConvertTo-Json -InputObject ([ordered]@{ draft = $false })) -ContentType 'application/json' -TimeoutSec 60 -UseBasicParsing
+        $url = [string](Get-JsonProp $pub 'html_url')
+        if (-not $url) { $url = [string](Get-JsonProp $rel 'html_url') }
+        $url
+    } catch {
+        $err = $_.Exception.Message
+        try { Invoke-RestMethod -Method Delete -Uri $relUrl -Headers $headers -TimeoutSec 60 -UseBasicParsing | Out-Null } catch { $null = $_ }
+        throw "publish failed: $err"
     }
-    [string]$rel.html_url
 }
 
 Export-ModuleMember -Function Test-PublishPreconditions, New-GitHubRelease

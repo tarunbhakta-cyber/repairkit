@@ -23,28 +23,60 @@ $contentPatterns = [ordered]@{
     'RSA private key (XML)' = '<RSAKeyValue>.*<D>'
 }
 
-# 1. Files that must never be tracked.
-foreach ($f in Invoke-Git @('ls-files')) {
-    if (-not $f) { continue }
-    if ($f -match '^(output|diagnostic-output|config|cache|kit|release-out)/' -or
-        $f -match '\.(backup|pfx|pem|key|evtx|dmp)$' -or
-        $f -match '(^|/)(session\.json|actions\.jsonl)$' -or
-        $f -match 'PC Service Report') {
-        Add-Finding $f 'This file must not be in a public repository.'
+function Test-BadPath {
+    param([string]$Path)
+    $Path -match '^(output|diagnostic-output|config|cache|kit|release-out)/' -or
+        $Path -match '\.(backup|pfx|pem|key|evtx|dmp)$' -or
+        $Path -match '(^|/)(session\.json|actions\.jsonl)$' -or
+        $Path -match 'PC Service Report'
+}
+
+# Applies the content and email rules to one line of text.
+function Test-TextLine {
+    param([string]$Where, [string]$Line)
+    foreach ($k in $contentPatterns.Keys) {
+        if ($Line -match $contentPatterns[$k]) { Add-Finding $Where "$k found." }
+    }
+    foreach ($m in [regex]::Matches($Line, $emailPattern)) {
+        if ($m.Value -notmatch $allowedEmail) { Add-Finding $Where "Email address in content: $($m.Value)" }
     }
 }
 
-# 2. Secrets and email addresses anywhere in history (added lines of every commit).
+# 1. Files that must never be tracked (current tree).
+foreach ($f in Invoke-Git @('ls-files')) {
+    if (-not $f) { continue }
+    if (Test-BadPath $f) { Add-Finding $f 'This file must not be in a public repository.' }
+}
+
+# 1b. The same rules for every path that ever existed in history.
+$seenPath = @{}
+foreach ($f in Invoke-Git @('log', '--all', '--format=', '--name-only', '--diff-filter=AMR')) {
+    if (-not $f -or $seenPath.ContainsKey($f)) { continue }
+    $seenPath[$f] = $true
+    if (Test-BadPath $f) { Add-Finding "history: $f" 'This file was committed once and is still in history.' }
+}
+
+# 2. Secrets and email addresses anywhere in history (added lines of every commit, merges and binaries included).
 $commit = ''
-foreach ($line in Invoke-Git @('log', '--all', '-p', '--no-color', '--format=commit %H')) {
+foreach ($line in Invoke-Git @('log', '--all', '-p', '-m', '--text', '--no-color', '--format=commit %H')) {
     if ($line -match '^commit ([0-9a-f]{40})$') { $commit = $Matches[1].Substring(0, 7); continue }
-    if (-not $line.StartsWith('+') -or $line.StartsWith('+++')) { continue }
-    foreach ($k in $contentPatterns.Keys) {
-        if ($line -match $contentPatterns[$k]) { Add-Finding "commit $commit" "$k in history." }
-    }
-    foreach ($m in [regex]::Matches($line, $emailPattern)) {
-        if ($m.Value -notmatch $allowedEmail) { Add-Finding "commit $commit" "Email address in content: $($m.Value)" }
-    }
+    if (-not $line.StartsWith('+')) { continue }
+    if ($line.StartsWith('+++ a/') -or $line.StartsWith('+++ b/') -or $line.StartsWith('+++ /dev/null')) { continue }
+    Test-TextLine "commit $commit" $line
+}
+
+# 2b. Every commit message body.
+$commit = ''
+foreach ($line in Invoke-Git @('log', '--all', '--format=commit %H%n%B')) {
+    if ($line -match '^commit ([0-9a-f]{40})$') { $commit = $Matches[1].Substring(0, 7); continue }
+    Test-TextLine "commit $commit message" $line
+}
+
+# 2c. Annotated tag messages and tagger emails.
+$tagName = ''
+foreach ($line in Invoke-Git @('for-each-ref', 'refs/tags', '--format=@@TAG %(refname:short)%0a%(taggeremail)%0a%(contents)')) {
+    if ($line -match '^@@TAG (.*)$') { $tagName = $Matches[1]; continue }
+    Test-TextLine "tag $tagName" ($line -replace '[<>]', '')
 }
 
 # 3. Commit author and committer emails become public with the repository.

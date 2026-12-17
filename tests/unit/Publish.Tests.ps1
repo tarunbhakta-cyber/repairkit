@@ -92,8 +92,76 @@ Describe 'New-GitHubRelease' {
         }
         $url = New-GitHubRelease -Owner 'o' -Repo 'r' -Tag 'v1.0.0' -Commit 'abc123' -Name 'RepairKit 1.0.0' -Token 't0k' -Assets @($a1, $a2)
         $url | Should -Be 'https://github.com/o/r/releases/tag/v1.0.0'
-        Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 1 -ParameterFilter { $Uri -eq 'https://api.github.com/repos/o/r/releases' -and $Method -eq 'Post' -and $Headers['Authorization'] -eq 'Bearer t0k' -and $Body -match '"tag_name":\s*"v1.0.0"' -and $Body -match 'abc123' }
+        Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 1 -ParameterFilter { $Uri -eq 'https://api.github.com/repos/o/r/releases' -and $Method -eq 'Post' -and $Headers['Authorization'] -eq 'Bearer t0k' -and $Body -match '"tag_name":\s*"v1.0.0"' -and $Body -match 'abc123' -and $Body -match '"draft":\s*true' }
         Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 1 -ParameterFilter { $Uri -eq 'https://uploads.github.com/repos/o/r/releases/7/assets?name=manifest.json' -and $InFile -eq $a1 }
         Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 1 -ParameterFilter { $Uri -eq 'https://uploads.github.com/repos/o/r/releases/7/assets?name=repairkit-1.0.0.zip' -and $ContentType -eq 'application/octet-stream' }
+        Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 1 -ParameterFilter { $Uri -eq 'https://api.github.com/repos/o/r/releases/7' -and $Method -eq 'Patch' -and $Body -match '"draft":\s*false' }
+        Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 0 -ParameterFilter { $Method -eq 'Delete' }
+    }
+    It 'deletes the draft and throws when an upload fails' {
+        $a1 = Join-Path $TestDrive 'm2.json'; Set-Content -LiteralPath $a1 -Value '{}' -Encoding ASCII
+        $a2 = Join-Path $TestDrive 'z2.zip'; Set-Content -LiteralPath $a2 -Value 'z' -Encoding ASCII
+        Mock Invoke-RestMethod -ModuleName Publish {
+            if ($Method -eq 'Delete') { return $null }
+            if ($Uri -eq 'https://api.github.com/repos/o/r/releases') {
+                return [pscustomobject]@{ id = 7; upload_url = 'https://uploads.github.com/repos/o/r/releases/7/assets{?name,label}'; html_url = 'https://github.com/o/r/releases/tag/v1.0.0' }
+            }
+            if ($Uri -like '*name=z2.zip') { throw 'boom upload' }
+            [pscustomobject]@{ state = 'uploaded' }
+        }
+        { New-GitHubRelease -Owner 'o' -Repo 'r' -Tag 'v1.0.0' -Commit 'abc123' -Name 'n' -Token 't' -Assets @($a1, $a2) } | Should -Throw '*publish failed*boom upload*'
+        Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 1 -ParameterFilter { $Method -eq 'Delete' -and $Uri -eq 'https://api.github.com/repos/o/r/releases/7' }
+        Should -Invoke Invoke-RestMethod -ModuleName Publish -Times 0 -ParameterFilter { $Method -eq 'Patch' }
+    }
+    It 'throws a clear error when GitHub returns no upload_url' {
+        $a1 = Join-Path $TestDrive 'm3.json'; Set-Content -LiteralPath $a1 -Value '{}' -Encoding ASCII
+        Mock Invoke-RestMethod -ModuleName Publish { [pscustomobject]@{ html_url = 'x' } }
+        { New-GitHubRelease -Owner 'o' -Repo 'r' -Tag 't' -Commit 'c' -Name 'n' -Token 't' -Assets @($a1) } | Should -Throw '*upload_url*'
+    }
+}
+
+Describe 'Test-PublicReady history coverage' {
+    It 'finds a session file that was committed and later deleted' {
+        $r = New-TempRepo 'hist'
+        New-Item -ItemType Directory -Path (Join-Path $r 'output\T1') | Out-Null
+        Set-Content -LiteralPath (Join-Path $r 'output\T1\session.json') -Value '{}' -Encoding ASCII
+        & git -C $r add -A -f; & git -C $r commit -q -m 'bad' 2>&1 | Out-Null
+        & git -C $r rm -q -r -f output 2>&1 | Out-Null
+        & git -C $r commit -q -m 'remove' 2>&1 | Out-Null
+        $f = @(& $script:ready -RepoRoot $r -PassThru)
+        @($f | Where-Object { $_.Where -eq 'history: output/T1/session.json' }).Count | Should -Be 1
+    }
+    It 'flags an email only in a commit message body but allows a noreply trailer' {
+        $r = New-TempRepo 'msg'
+        Set-Content -LiteralPath (Join-Path $r 'a.txt') -Value 'a' -Encoding ASCII
+        & git -C $r add -A
+        & git -C $r commit -q -m 'add a' -m 'contact x.y@hotmail.com' -m 'Co-Authored-By: Bot <noreply@anthropic.com>' 2>&1 | Out-Null
+        $f = @(& $script:ready -RepoRoot $r -PassThru)
+        @($f | Where-Object { $_.What -match 'x\.y@hotmail\.com' -and $_.Where -match 'message' }).Count | Should -BeGreaterThan 0
+        @($f | Where-Object { $_.What -match 'noreply@anthropic\.com' }).Count | Should -Be 0
+    }
+    It 'finds a token that only appears in a merge conflict resolution' {
+        $r = New-TempRepo 'merge'
+        Set-Content -LiteralPath (Join-Path $r 'c.txt') -Value 'base' -Encoding ASCII
+        & git -C $r add -A; & git -C $r commit -q -m 'base' 2>&1 | Out-Null
+        $main = (& git -C $r rev-parse --abbrev-ref HEAD).Trim()
+        & git -C $r checkout -q -b side 2>&1 | Out-Null
+        Set-Content -LiteralPath (Join-Path $r 'c.txt') -Value 'side' -Encoding ASCII
+        & git -C $r commit -q -am 'side' 2>&1 | Out-Null
+        & git -C $r checkout -q $main 2>&1 | Out-Null
+        Set-Content -LiteralPath (Join-Path $r 'c.txt') -Value 'main' -Encoding ASCII
+        & git -C $r commit -q -am 'main' 2>&1 | Out-Null
+        & git -C $r merge side 2>&1 | Out-Null
+        Set-Content -LiteralPath (Join-Path $r 'c.txt') -Value ('resolved ghp_' + ('B' * 36)) -Encoding ASCII
+        & git -C $r add -A; & git -C $r commit -q -m 'merge' 2>&1 | Out-Null
+        (& git -C $r rev-list --merges --count HEAD).Trim() | Should -Be '1'
+        $f = @(& $script:ready -RepoRoot $r -PassThru)
+        @($f | Where-Object { $_.What -match 'GitHub token' -and $_.Where -match '^commit [0-9a-f]{7}$' }).Count | Should -BeGreaterThan 0
+    }
+    It 'finds a private key in an annotated tag message' {
+        $r = New-TempRepo 'tag'
+        & git -C $r tag -a v9 -m '-----BEGIN RSA PRIVATE KEY-----' 2>&1 | Out-Null
+        $f = @(& $script:ready -RepoRoot $r -PassThru)
+        @($f | Where-Object { $_.Where -eq 'tag v9' -and $_.What -match 'private key' }).Count | Should -BeGreaterThan 0
     }
 }
