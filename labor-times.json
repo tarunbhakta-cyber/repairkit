@@ -13,6 +13,11 @@
       "Install Windows updates (round 6)": 15,
       "Install Windows updates (round 7)": 15,
       "Install Windows updates (round 8)": 15
+    },
+    "Update.Drivers": {
+      "Install display driver updates": 15,
+      "Install driver updates": 20,
+      "Install driver updates (second pass)": 10
     }
   }
 }
