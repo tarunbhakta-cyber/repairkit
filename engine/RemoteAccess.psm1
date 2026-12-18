@@ -428,13 +428,15 @@ function Find-RemoteAccessHit {
     # Hits are recorded with a verdict and built at the end, so an unproven Installed/Service/Process hit
     # can borrow proof from another proven hit of the same tool.
     $recs = New-Object System.Collections.Generic.List[object]
-    $add = { param($Match, [string]$Kind, [string]$Source, [string]$Path, [string]$InstallDate, [bool]$IsRunning, $Facts, [hashtable]$Extra, [string]$ProofPath)
+    $add = { param($Match, [string]$Kind, [string]$Source, [string]$Path, [string]$InstallDate, [bool]$IsRunning, $Facts, [hashtable]$Extra, [string]$ProofPath, [bool]$machineEntry = $true)
         $verdict = 'Proven'
         if ([bool]$Match.Tool.Trusted) {
             if (-not $PSBoundParameters.ContainsKey('ProofPath')) { $ProofPath = $Path }
             $verdict = Get-RaTrustVerdict -Tool $Match.Tool -Facts $Facts -Path $ProofPath -TrustRoots $trustRoots
+            if ($ProofPath -eq '*deny*' -and $verdict -ne 'Proven') { $verdict = 'Lookalike' }
         }
-        $recs.Add([pscustomobject]@{ Match = $Match; Kind = $Kind; Source = $Source; Path = $Path; Date = $InstallDate; Running = $IsRunning; Facts = $Facts; Extra = $Extra; Verdict = $verdict })
+        $seeds = ($Kind -ne 'Installed') -or $machineEntry
+        $recs.Add([pscustomobject]@{ Match = $Match; Kind = $Kind; Source = $Source; Path = $Path; Date = $InstallDate; Running = $IsRunning; Facts = $Facts; Extra = $Extra; Verdict = $verdict; Seeds = $seeds })
     }
 
     foreach ($e in @(Get-ArpEntry -AllUsers)) {
@@ -445,20 +447,26 @@ function Find-RemoteAccessHit {
         if ($loc.Length -gt 3) {
             foreach ($rp in @($running.Keys)) { if ($rp.StartsWith($loc.ToLowerInvariant() + '\')) { $isRunning = $true; break } }
         }
-        # Judge the entry by its uninstaller or icon program; fall back to the install folder when none can be read.
-        $proof = ''; $efacts = $null
+        # Judge the entry by its uninstaller or icon program. If such a program exists its own path decides.
+        # The install folder is a fallback only for a machine-wide entry (a per-user entry is writable without admin)
+        # and only when that folder exists.
+        $machine = ([string](Get-RaProp $e 'Scope')) -in @('Machine', 'Machine32')
+        $proof = ''; $efacts = $null; $cand = ''
         foreach ($cmd in @([string](Get-RaProp $e 'UninstallString'), [string](Get-RaProp $e 'QuietUninstallString'), [string](Get-RaProp $e 'DisplayIcon'))) {
             $ex = (Split-RaCommandLine -CommandLine ($cmd -replace ',\s*-?\d+\s*$', '')).Exe
             if (-not $ex -or $ex -notmatch '(?i)\.exe$' -or $ex -match '(?i)\\msiexec\.exe$') { continue }
-            if (-not $proof) { $proof = $ex }
             $f = & $factsFor $ex
-            if ($f -and [string]$f.SignatureStatus -and [string]$f.SignatureStatus -ne 'Unknown') { $efacts = $f; $proof = $ex; break }
+            if ($f -and [string]$f.SignatureStatus -and [string]$f.SignatureStatus -ne 'Unknown') { $efacts = $f; $cand = $ex; break }
+            if (-not $cand -and (Test-Path -LiteralPath $ex -PathType Leaf)) { $cand = $ex }
         }
-        if ($loc -and (-not $efacts) -and -not (Test-RaUnderTrustRoot $proof $trustRoots)) { $proof = $loc + '\x' }
+        if ($efacts) { $proof = $cand }
+        elseif ($cand) { $proof = $cand }
+        elseif ($loc -and (Test-Path -LiteralPath $loc -PathType Container)) { $proof = $loc + '\x' }
+        if (-not $efacts -and -not $machine -and $proof) { $proof = '*deny*' }
         & $add $m 'Installed' 'Uninstall entry' ([string](Get-RaProp $e 'KeyPath')) (ConvertTo-RaDate ([string](Get-RaProp $e 'InstallDate'))) $isRunning $efacts @{
             DisplayName = [string]$e.DisplayName; UninstallString = [string](Get-RaProp $e 'UninstallString')
             QuietUninstallString = [string](Get-RaProp $e 'QuietUninstallString'); Scope = [string](Get-RaProp $e 'Scope'); InstallLocation = $loc
-        } $proof
+        } $proof $machine
     }
     foreach ($s in @(Get-RaService)) {
         $facts = & $factsFor ([string]$s.Path)
@@ -497,7 +505,7 @@ function Find-RemoteAccessHit {
         & $add $m 'Portable' 'File in a user folder' ([string]$f.Path) $created ($running.ContainsKey(([string]$f.Path).ToLowerInvariant())) $facts @{ Size = [long]$f.Length }
     }
     $provenTools = @{}
-    foreach ($r in $recs) { if ($r.Verdict -eq 'Proven' -and [bool]$r.Match.Tool.Trusted) { $provenTools[[string]$r.Match.Tool.Id] = $true } }
+    foreach ($r in $recs) { if ($r.Verdict -eq 'Proven' -and $r.Seeds -and [bool]$r.Match.Tool.Trusted) { $provenTools[[string]$r.Match.Tool.Id] = $true } }
     foreach ($r in $recs) {
         $verdict = $r.Verdict
         if ($verdict -eq 'Unproven') {

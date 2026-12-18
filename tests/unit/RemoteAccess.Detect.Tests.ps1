@@ -143,6 +143,35 @@ Describe 'Find-RemoteAccessHit and Get-RemoteAccessTool' {
         $tools[0].Id | Should -Be 'kaseya'
         @($tools[0].Hits).Count | Should -Be 3
     }
+    It 'does not let a per-user Kaseya entry pointing at the install folder become trusted or seed proof' {
+        $dir = Join-Path $script:pf86 'Kaseya\x'
+        Mock Test-Path -ModuleName RemoteAccess { $true } -ParameterFilter { $LiteralPath -eq $dir }
+        $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = ''; InstallLocation = $dir; UninstallString = ''; QuietUninstallString = ''; DisplayIcon = ''; KeyPath = 'HKCU\x'; Scope = 'User:S-1-5-21-1-2-3-1001' })
+        $script:proc = @([pscustomobject]@{ Id = 3; Name = 'AgentMon.exe'; Path = '' })
+        $tools = @(Get-RemoteAccessTool -Catalog $script:cat)
+        $tools.Count | Should -Be 1
+        $tools[0].Id | Should -Be 'kaseya-lookalike'
+        $tools[0].Trusted | Should -BeFalse
+    }
+    It 'trusts a machine-wide Kaseya entry whose install folder exists and has no uninstaller exe' {
+        $dir = Join-Path $script:pf86 'Kaseya\x'
+        Mock Test-Path -ModuleName RemoteAccess { $true } -ParameterFilter { $LiteralPath -eq $dir }
+        $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = ''; InstallLocation = $dir; UninstallString = ''; QuietUninstallString = ''; DisplayIcon = ''; KeyPath = 'HKLM\x'; Scope = 'Machine' })
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya'
+        $t.Trusted | Should -BeTrue
+    }
+    It 'lets an existing unreadable uninstaller outside the install folder decide, not the install location' {
+        $dir = Join-Path $script:pf86 'Kaseya\x'
+        $exe = Join-Path $TestDrive 'Downloads\KASetup.exe'
+        New-Item -ItemType Directory -Path (Split-Path $exe) -Force | Out-Null
+        Set-Content -LiteralPath $exe -Value 'x'
+        Mock Test-Path -ModuleName RemoteAccess { $true } -ParameterFilter { $LiteralPath -eq $dir }
+        $script:facts[$exe] = [pscustomobject]@{ Signer = ''; SignatureStatus = 'Unknown'; Product = ''; OriginalName = '' }
+        $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = ''; InstallLocation = $dir; UninstallString = "`"$exe`""; QuietUninstallString = ''; DisplayIcon = ''; KeyPath = 'HKLM\x'; Scope = 'Machine' })
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya-lookalike'
+    }
     It 'keeps an unprovable Kaseya entry a look-alike when nothing else proves it' {
         $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = ''; InstallLocation = ''; UninstallString = ''; QuietUninstallString = ''; KeyPath = 'HKLM\x'; Scope = 'Machine32' })
         @(Get-RemoteAccessTool -Catalog $script:cat)[0].Id | Should -Be 'kaseya-lookalike'
