@@ -4,7 +4,7 @@ Import-Module (Join-Path $PSScriptRoot 'RemoteAccess.psm1')
 
 # Ruling 35 (tightened): a phone number needs phone-like grouping. North American: (800) 555-1234, 800-555-1234, 1-800-555-1234, +1 800 555 1234.
 # International: starts with + and has separators between groups. Bare digit runs (2147483647, =+1000000000) and version numbers do not match.
-$script:PhonePattern = '(?<![\w.])(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]?\d{4}(?![\w])|(?<![\w+])\+\d{1,3}[\s.\-]\(?\d{1,4}\)?[\s.\-]\d{2,4}(?:[\s.\-]\d{2,4}){1,3}(?!\d)'
+$script:PhonePattern = '(?<![\w.])(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]?\d{4}(?![\w])|(?<![\w+])\+\d{1,3}[\s.\-]\(?\d{1,5}\)?[\s.\-]\d{2,6}(?:[\s.\-]\d{2,6}){0,3}(?!\d)'
 $script:SupportWordPattern = '(?i)support|help\s*desk|microsoft|windows'
 
 # Customer text once an action is done (spec E: plain words).
@@ -56,6 +56,13 @@ function Test-ScamCloudOnly {
 
 # ---- Data sources (read-only) ----
 
+# A local account's ADSI path is WinNT://<COMPUTER>/<name>, or WinNT://<DOMAIN>/<COMPUTER>/<name> on a domain-joined PC.
+function Test-ScamLocalAdsiPath {
+    param([string]$Path, [string]$ComputerName)
+    if (-not $ComputerName) { return $false }
+    [bool]($Path -match ('(?i)^WinNT://(?:[^/]+/)?' + [regex]::Escape($ComputerName) + '/[^/]+$'))
+}
+
 # Fallback when Get-LocalGroupMember fails (it breaks on some PCs with orphaned or domain members): ADSI. Returns { Sid; Local }.
 function Get-ScamAdsiAdminMember {
     [CmdletBinding()]
@@ -65,7 +72,7 @@ function Get-ScamAdsiAdminMember {
         $o = [ADSI]$m
         $sid = (New-Object Security.Principal.SecurityIdentifier(([byte[]]$o.InvokeGet('objectSid')), 0)).Value
         $path = [string]$o.Path
-        $local = ([string]$o.SchemaClassName -eq 'User') -and ($path -match ('^WinNT://' + [regex]::Escape([string]$env:COMPUTERNAME) + '/[^/]+$'))
+        $local = ([string]$o.SchemaClassName -eq 'User') -and (Test-ScamLocalAdsiPath -Path $path -ComputerName ([string]$env:COMPUTERNAME))
         [pscustomobject]@{ Sid = $sid; Local = [bool]$local }
     }
 }
@@ -258,14 +265,26 @@ function Get-ScamProxyData {
     $domain = $false
     try { $domain = [bool](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).PartOfDomain } catch { $domain = $false }
     $polSub = 'Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings'
-    $machinePolicy = [bool](Get-Item -LiteralPath "HKLM:\$polSub" -ErrorAction SilentlyContinue)
-    $perUser = $null -ne (Get-ScamRegistryValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings' 'ProxySettingsPerUser')
+    $ieSub = 'Software\Policies\Microsoft\Internet Explorer\Control Panel'
+    # Only proxy-related policy VALUES count: stock Windows creates the Policies keys without them.
+    $hasPolicy = {
+        param([string]$Root)
+        foreach ($n in 'ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL', 'AutoDetect', 'ProxySettingsPerUser') {
+            if ($null -ne (Get-ScamRegistryValue "$Root\$polSub" $n)) { return $true }
+        }
+        foreach ($n in 'Proxy', 'Autoconfig') {
+            if ((Get-ScamRegistryValue "$Root\$ieSub" $n) -eq 1) { return $true }
+        }
+        $false
+    }
+    $machinePolicy = [bool](& $hasPolicy 'HKLM:')
+    $perUser = $null -ne (Get-ScamRegistryValue "HKLM:\$polSub" 'ProxySettingsPerUser')
     foreach ($sid in @(Get-LoadedUserSid)) {
         $k = "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
         $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
         if (-not $p) { continue }
         $get = { param($n) $x = $p.PSObject.Properties[$n]; if ($x -and $null -ne $x.Value) { $x.Value } else { $null } }
-        $userPolicy = [bool](Get-Item -LiteralPath "Registry::HKEY_USERS\$sid\$polSub" -ErrorAction SilentlyContinue)
+        $userPolicy = [bool](& $hasPolicy "Registry::HKEY_USERS\$sid")
         [pscustomobject]@{
             Sid = $sid; KeyPath = $k; ProxyEnable = (& $get 'ProxyEnable'); ProxyServer = [string](& $get 'ProxyServer'); AutoConfigURL = [string](& $get 'AutoConfigURL')
             PolicyPresent = ($machinePolicy -or $userPolicy); PerUserPolicy = $perUser; PartOfDomain = $domain
@@ -402,30 +421,44 @@ function Get-ScamLegalNotice {
     }
 }
 
-# Text of a support file ready to judge: script and style blocks are removed from web pages.
+# Text of a support file ready to judge. Web pages: script and style blocks are removed, tags become spaces (a tel: link with an
+# 11-digit number starting with 1 keeps its number), entities are decoded and whitespace is collapsed, so markup never counts as distance.
 function ConvertTo-ScamFileText {
     param([string]$Name, [string]$Text)
-    if ($Name -match '(?i)\.html?$') { $Text = [regex]::Replace($Text, '(?is)<(script|style)\b.*?</\1\s*>', ' ') }
-    $Text
+    if ($Name -match '(?i)\.html?$') {
+        $Text = [regex]::Replace($Text, '(?is)<(script|style)\b.*?</\1\s*>', ' ')
+        $Text = [regex]::Replace($Text, '(?s)<[^>]*>', {
+            param($m)
+            $t = [regex]::Match($m.Value, '(?i)href\s*=\s*["'']?tel:\+?(1\d{10})(?!\d)')
+            if ($t.Success) { $d = $t.Groups[1].Value; return " $($d[0])-$($d.Substring(1, 3))-$($d.Substring(4, 3))-$($d.Substring(7, 4)) " }
+            ' '
+        })
+        $Text = [System.Net.WebUtility]::HtmlDecode($Text)
+    }
+    ([regex]::Replace($Text, '[\s\x00]+', ' ')).Trim()
 }
 
-# A support word and a phone number within 100 characters of each other. Returns the snippet (at most 120 characters), or ''.
+# A support word near a phone number (within 100 characters either side). Returns the snippet (at most 120 characters), or ''.
 function Find-ScamSupportSnippet {
     param([AllowEmptyString()][string]$Text, [int]$MaxGap = 100)
     if (-not $Text) { return '' }
-    $kws = @([regex]::Matches($Text, $script:SupportWordPattern) | Select-Object -First 50)
-    $phs = @([regex]::Matches($Text, $script:PhonePattern) | Select-Object -First 50)
-    foreach ($k in $kws) {
-        foreach ($p in $phs) {
-            $gap = 0
-            if ($p.Index -ge ($k.Index + $k.Length)) { $gap = $p.Index - ($k.Index + $k.Length) }
-            elseif ($k.Index -ge ($p.Index + $p.Length)) { $gap = $k.Index - ($p.Index + $p.Length) }
-            if ($gap -gt $MaxGap) { continue }
-            $start = [math]::Min($k.Index, $p.Index)
-            $end = [math]::Max($k.Index + $k.Length, $p.Index + $p.Length)
-            $len = [math]::Min($end - $start, 120)
-            return (([regex]::Replace($Text.Substring($start, $len), '[\s\x00-\x1f]+', ' ')).Trim())
+    $kwPattern = '(?i)support|help\s*desk|microsoft|windows|defender|security|virus|blocked|infected|locked'
+    foreach ($p in @([regex]::Matches($Text, $script:PhonePattern) | Select-Object -First 200)) {
+        $ws = [math]::Max(0, $p.Index - $MaxGap)
+        $we = [math]::Min($Text.Length, $p.Index + $p.Length + $MaxGap)
+        $best = $null
+        foreach ($k in [regex]::Matches($Text.Substring($ws, $we - $ws), $kwPattern)) {
+            $ki = $ws + $k.Index
+            if ($ki -ge ($p.Index + $p.Length)) { $g = $ki - ($p.Index + $p.Length) }
+            elseif (($ki + $k.Length) -le $p.Index) { $g = $p.Index - ($ki + $k.Length) }
+            else { $g = 0 }
+            if ($g -le $MaxGap -and ($null -eq $best -or $ki -lt $best.Index)) { $best = @{ Index = $ki; Length = $k.Length } }
         }
+        if ($null -eq $best) { continue }
+        $start = [math]::Min($best.Index, $p.Index)
+        $end = [math]::Max($best.Index + $best.Length, $p.Index + $p.Length)
+        if (($end - $start) -gt 120) { $start = $end - 120 }
+        return $Text.Substring($start, $end - $start).Trim()
     }
     ''
 }
@@ -508,8 +541,9 @@ function Get-ScamBrowserPolicy {
 
 # Security and update names (whole labels, or a known suffix). Bank names: known bank labels only, never a substring.
 $script:SecurityLabels = 'windowsupdate', 'defender', 'windowsdefender', 'smartscreen', 'mcafee', 'norton', 'symantec', 'avast', 'avg', 'kaspersky', 'eset', 'bitdefender', 'malwarebytes', 'sophos', 'trendmicro', 'webroot'
-$script:SecuritySuffixes = 'update.microsoft.com', 'download.microsoft.com', 'windowsupdate.com'
+$script:SecuritySuffixes = 'update.microsoft.com', 'download.microsoft.com', 'windowsupdate.com', 'delivery.mp.microsoft.com', 'definitionupdates.microsoft.com', 'wdcp.microsoft.com', 'wd.microsoft.com', 'smartscreen.microsoft.com'
 $script:BankLabels = 'chase', 'wellsfargo', 'bankofamerica', 'citibank', 'capitalone', 'usbank', 'pnc', 'hsbc', 'barclays', 'lloyds', 'natwest', 'paypal'
+$script:BrandLabels = 'microsoft', 'windows', 'windowsupdate', 'live', 'office', 'office365', 'outlook', 'msn', 'bing', 'apple', 'icloud', 'google', 'gmail', 'amazon', 'paypal'
 
 function Test-ScamHostName {
     param([string]$Name, [string[]]$Labels, [string[]]$Suffixes = @())
@@ -534,7 +568,7 @@ function Get-ScamHostsEntry {
         if ($names.Count -eq 0) { continue }
         $blocking = ($ip -match '^(0\.0\.0\.0|127\.\d+\.\d+\.\d+|::1?)$')
         $sec = @($names | Where-Object { Test-ScamHostName -Name $_ -Labels $script:SecurityLabels -Suffixes $script:SecuritySuffixes })
-        $bank = @($names | Where-Object { Test-ScamHostName -Name $_ -Labels $script:BankLabels })
+        $bank = @($names | Where-Object { (Test-ScamHostName -Name $_ -Labels (@($script:BankLabels) + @($script:BrandLabels))) -or ($_.ToLowerInvariant().TrimEnd('.').EndsWith('microsoftonline.com')) })
         $warn = ($sec.Count -gt 0) -or ((-not $blocking) -and ($bank.Count -gt 0))
         if ($warn) {
             $kind = 'redirects'
@@ -565,7 +599,7 @@ function Get-ScamProxy {
         if ($parts.Count -eq 0) { continue }
         # Policy, per-machine proxy or a domain: usually a work network, so never offered for removal.
         $managed = @()
-        if (Get-ScamProp $p 'PolicyPresent') { $managed += 'an Internet Settings policy exists' }
+        if (Get-ScamProp $p 'PolicyPresent') { $managed += 'a proxy policy is set' }
         if (Get-ScamProp $p 'PerUserPolicy') { $managed += 'ProxySettingsPerUser is set' }
         if (Get-ScamProp $p 'PartOfDomain') { $managed += 'the PC is joined to a domain' }
         if ($managed.Count -gt 0) {
@@ -757,4 +791,4 @@ function Invoke-ScamScan {
     }
 }
 
-Export-ModuleMember -Function Test-ScamPhone, Find-ScamSupportSnippet, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, Invoke-ScamScan
+Export-ModuleMember -Function Test-ScamPhone, Test-ScamLocalAdsiPath, Find-ScamSupportSnippet, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, Invoke-ScamScan

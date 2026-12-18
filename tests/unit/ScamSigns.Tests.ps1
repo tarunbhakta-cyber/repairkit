@@ -281,12 +281,47 @@ Describe 'Scam sign rules' {
         It 'needs the support word and the phone number close together, and ignores script blocks' {
             Mock Get-ScamSupportFileData -ModuleName ScamSigns { @(
                 [pscustomobject]@{ Path = 'C:\a\ok.txt'; Name = 'ok.txt'; Text = 'Microsoft Support call 1-888-555-0199 now' },
-                [pscustomobject]@{ Path = 'C:\a\far.txt'; Name = 'far.txt'; Text = ('Windows ' + (' ' * 300) + 'call 1-888-555-0199') },
+                [pscustomobject]@{ Path = 'C:\a\far.txt'; Name = 'far.txt'; Text = ('Windows ' + ('lorem ipsum ' * 30) + 'call 1-888-555-0199') },
                 [pscustomobject]@{ Path = 'C:\a\page.html'; Name = 'page.html'; Text = '<html><script>var windows = "support"; var n = "800-555-1234";</script><body>Hello</body></html>' },
                 [pscustomobject]@{ Path = 'C:\a\num.txt'; Name = 'num.txt'; Text = 'Windows support id=+1000000000 and 2147483647' }) }
             $s = @(Get-ScamSupportFile)
             @($s | ForEach-Object { $_.Target }) | Should -Be @('C:\a\ok.txt')
             $s[0].Evidence | Should -Match 'Microsoft Support call 1-888-555-0199'
+        }
+        It 'finds a scam page whose markup sits between the words and the number, and many early Windows words' {
+            $page = '<html><head><style>.a{color:red}</style></head><body><h1 class="title">Windows Defender Security Center</h1><div class="box" id="x1"><p class="cta-line">Call now: <a href="tel:18885550199">1-888-555-0199</a></p></div></body></html>'
+            $many = '<p>' + (('Windows ') * 40) + '</p>' + ('<div class="filler-block-of-markup-to-pad-the-distance">lorem ipsum dolor sit amet</div>' * 6) + '<p>Your PC is infected. Call 1-888-555-0123</p>'
+            Mock Get-ScamSupportFileData -ModuleName ScamSigns { @(
+                [pscustomobject]@{ Path = 'C:\a\scam.html'; Name = 'scam.html'; Text = $script:page },
+                [pscustomobject]@{ Path = 'C:\a\many.html'; Name = 'many.html'; Text = $script:many },
+                [pscustomobject]@{ Path = 'C:\a\tel.html'; Name = 'tel.html'; Text = '<h1>Security alert</h1><a href="tel:+18885550199">Tap here</a>' }) }
+            $script:page = $page; $script:many = $many
+            @(Get-ScamSupportFile | ForEach-Object { $_.Target }) | Should -Be @('C:\a\scam.html', 'C:\a\many.html', 'C:\a\tel.html')
+        }
+        It 'treats a proxy policy key without proxy values as unmanaged, and one with a proxy value as managed' {
+            Mock Get-LoadedUserSid -ModuleName ScamSigns { 'S-1-5-21-9-9-9-1001' }
+            Mock Get-CimInstance -ModuleName ScamSigns { [pscustomobject]@{ PartOfDomain = $false } }
+            Mock Get-ItemProperty -ModuleName ScamSigns { [pscustomobject]@{ ProxyEnable = 1; ProxyServer = '10.9.9.9:8080' } }
+            $script:polValues = @{}
+            Mock Get-ScamRegistryValue -ModuleName ScamSigns { if ($script:polValues.ContainsKey("$Path|$Name")) { $script:polValues["$Path|$Name"] } else { $null } }
+            $script:polValues = @{ 'HKLM:\Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings|CallLegacyWCMPolicies' = 0 }
+            $d = @(Get-ScamProxyData)
+            $d[0].PolicyPresent | Should -BeFalse
+            $script:polValues = @{ 'HKLM:\Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings|ProxyServer' = 'x:1' }
+            @(Get-ScamProxyData)[0].PolicyPresent | Should -BeTrue
+            $script:polValues = @{ 'Registry::HKEY_USERS\S-1-5-21-9-9-9-1001\Software\Policies\Microsoft\Internet Explorer\Control Panel|Proxy' = 1 }
+            @(Get-ScamProxyData)[0].PolicyPresent | Should -BeTrue
+        }
+        It 'warns for redirects of Microsoft and brand names and for blocked Defender and update names' {
+            Mock Get-ScamHostsData -ModuleName ScamSigns { @('203.0.113.5 support.microsoft.com', '203.0.113.5 login.microsoftonline.com', '0.0.0.0 vortex.data.microsoft.com', '0.0.0.0 definitionupdates.microsoft.com', '0.0.0.0 login.microsoftonline.com') }
+            @(Get-ScamHostsEntry | ForEach-Object { "$($_.Severity)/$($_.Target)" }) | Should -Be @(
+                'Warn/203.0.113.5 support.microsoft.com', 'Warn/203.0.113.5 login.microsoftonline.com', 'Warn/0.0.0.0 definitionupdates.microsoft.com',
+                'Info/0.0.0.0 vortex.data.microsoft.com', 'Info/0.0.0.0 login.microsoftonline.com')
+        }
+        It 'recognises local ADSI paths with and without a domain prefix' {
+            Test-ScamLocalAdsiPath -Path 'WinNT://MYPC/helpdesk' -ComputerName 'mypc' | Should -BeTrue
+            Test-ScamLocalAdsiPath -Path 'WinNT://CORP/MYPC/helpdesk' -ComputerName 'MYPC' | Should -BeTrue
+            Test-ScamLocalAdsiPath -Path 'WinNT://CORP/bob' -ComputerName 'MYPC' | Should -BeFalse
         }
         It 'removes duplicate signs by key' {
             Mock Get-ScamProxyData -ModuleName ScamSigns { @(
@@ -311,6 +346,8 @@ Describe 'Test-ScamPhone' {
         @{ Text = 'id=+1000000000'; Expected = $false }
         @{ Text = 'max 2147483647'; Expected = $false }
         @{ Text = '8005551234'; Expected = $false }
+        @{ Text = 'call +44 7911 123456'; Expected = $true }
+        @{ Text = '+91 98765 43210'; Expected = $true }
     ) {
         Test-ScamPhone -Text $Text | Should -Be $Expected
     }
