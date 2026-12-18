@@ -58,6 +58,12 @@ Describe 'Test-FixDefinition' {
         $f = New-MinimalFix 'A.One'; $f.Steps = @(@{ Name = 'x'; Run = { }; Confirm = 'true' })
         { Test-FixDefinition -Fix $f } | Should -Throw '*Confirm must be a boolean*'
     }
+    It 'rejects Preparatory given as a string and accepts a boolean' {
+        $f = New-MinimalFix 'A.One'; $f.Steps = @(@{ Name = 'x'; Run = { }; Preparatory = 'yes' })
+        { Test-FixDefinition -Fix $f } | Should -Throw '*Preparatory must be a boolean*'
+        $f = New-MinimalFix 'A.One'; $f.Steps = @(@{ Name = 'x'; Run = { }; Preparatory = $true })
+        { Test-FixDefinition -Fix $f } | Should -Not -Throw
+    }
     It 'rejects a trigger that is not a valid regex' {
         $f = New-MinimalFix 'A.One' -Triggers @('(')
         { Test-FixDefinition -Fix $f } | Should -Throw '*is not a valid regex*'

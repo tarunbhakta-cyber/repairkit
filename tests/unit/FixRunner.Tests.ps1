@@ -184,6 +184,81 @@ Describe 'Invoke-Fix' {
         $r.Status | Should -Be 'Failed'
         $r.Message | Should -Be 'still broken'
     }
+    It 'finishes Skipped when a preparatory step completed and every real step was declined' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'prepare tool'; Preparatory = $true; Run = { $script:ran.Add('prep') } },
+            @{ Name = 'real work'; Run = { @{ Declined = $true; Detail = 'Nothing chosen.' } } }
+        ) -Verify { @{ Passed = $false; Detail = 'not reviewed yet' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        @($script:ran) | Should -Be @('prep')
+        $r.Steps[0].Status | Should -Be 'Completed'
+        $r.Status | Should -Be 'Skipped'
+        $r.Message | Should -Be 'Not approved by technician.'
+    }
+    It 'still fails when a preparatory step completed and a real step ran without fixing it' {
+        $fix = New-Fix -Steps @(
+            @{ Name = 'prepare tool'; Preparatory = $true; Run = { } },
+            @{ Name = 'real work'; Run = { } },
+            @{ Name = 'big one'; Confirm = $true; Run = { } }
+        ) -Verify { @{ Passed = $false; Detail = 'still broken' } }
+        $ctx = New-Ctx; $ctx.Confirm = { param($m) $false }
+        (Invoke-Fix -Fix $fix -Context $ctx).Status | Should -Be 'Failed'
+    }
+    It 'on resume of an online fix, waits for the network before verifying' {
+        Mock Start-Sleep -ModuleName FixRunner { }
+        $script:netCalls = 0
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { @{ NeedsReboot = $true } } }, @{ Name = 'b'; Run = { $script:ran.Add('b') } }) -Verify { }
+        $fix.Verify = { param($Ctx) @{ Passed = [bool](& $Ctx.TestInternet); Detail = 'checked online' } }
+        $fix.NeedsNet = $true
+        $ctx = New-Ctx; $ctx.ResumeNetWaitSec = 120
+        $ctx.TestInternet = { $script:netCalls++; $script:netCalls -ge 3 }
+        $prior = @([pscustomobject]@{ Name = 'a'; Status = 'Completed'; Detail = ''; RolledBack = $false; Seconds = 1 })
+        $r = Invoke-Fix -Fix $fix -Context $ctx -StartStep 1 -PriorSteps $prior
+        $r.Status | Should -Be 'Fixed'
+        $script:ran.Count | Should -Be 0
+        Should -Invoke Start-Sleep -ModuleName FixRunner -Times 2 -Exactly -ParameterFilter { $Seconds -eq 5 }
+    }
+    It 'on resume, bounds the wait for the network' {
+        Mock Start-Sleep -ModuleName FixRunner { }
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }, @{ Name = 'b'; Run = { $script:ran.Add('b') } }) -Verify { @{ Passed = $false; Detail = 'offline' } }
+        $fix.NeedsNet = $true
+        $ctx = New-Ctx; $ctx.ResumeNetWaitSec = 12; $ctx.TestInternet = { $false }
+        $null = Invoke-Fix -Fix $fix -Context $ctx -StartStep 1
+        Should -Invoke Start-Sleep -ModuleName FixRunner -Times 3 -Exactly
+    }
+    It 'does not wait for the network on a first run or for an offline fix' {
+        Mock Start-Sleep -ModuleName FixRunner { }
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $true; Detail = '' } }
+        $ctx = New-Ctx; $ctx.TestInternet = { $false }
+        $null = Invoke-Fix -Fix $fix -Context $ctx -StartStep 1
+        $fix.NeedsNet = $true
+        $null = Invoke-Fix -Fix $fix -Context $ctx
+        Should -Invoke Start-Sleep -ModuleName FixRunner -Times 0
+    }
+    It 'on resume still offline after the wait, fails (not Skipped) when work already ran' {
+        Mock Start-Sleep -ModuleName FixRunner { }
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { @{ NeedsReboot = $true } } }, @{ Name = 'b'; Run = { $script:ran.Add('b') } }) -Verify { @{ Passed = $false; Detail = 'No internet connection; the search could not run.' } }
+        $fix.NeedsNet = $true
+        $ctx = New-Ctx; $ctx.ResumeNetWaitSec = 0; $ctx.TestInternet = { $false }
+        $prior = @([pscustomobject]@{ Name = 'a'; Status = 'Completed'; Detail = ''; RolledBack = $false; Seconds = 1 })
+        $r = Invoke-Fix -Fix $fix -Context $ctx -StartStep 1 -PriorSteps $prior
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Be 'No internet connection after restart; the result could not be checked.'
+        $r.ReportNote | Should -Match 'could not be checked'
+        $r.ReportNote | Should -Not -Match '(?i)RepairKit|automat|script|winget'
+        $script:ran.Count | Should -Be 0
+        Import-Module (Join-Path $PSScriptRoot '..\..\engine\CustomerReport.psm1') -Force
+        $text = & (Get-Module CustomerReport) { param($x) Get-CustomerStatusText $x } $r
+        $text | Should -Not -Match '(?i)not performed'
+    }
+    It 'on resume offline with no completed earlier step, still reports no internet' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }, @{ Name = 'b'; Run = { } }) -Verify { @{ Passed = $false; Detail = 'offline' } }
+        $fix.NeedsNet = $true
+        $ctx = New-Ctx; $ctx.ResumeNetWaitSec = 0; $ctx.TestInternet = { $false }
+        $r = Invoke-Fix -Fix $fix -Context $ctx -StartStep 1 -PriorSteps @([pscustomobject]@{ Name = 'a'; Status = 'Declined'; Detail = ''; RolledBack = $false; Seconds = 0 })
+        $r.Status | Should -Be 'Skipped'
+        $r.Message | Should -Be 'No internet connection.'
+    }
     It 'records a step that returns Declined, skips Verify for it and goes on' {
         $script:verifies = 0
         $fix = New-Fix -Steps @(

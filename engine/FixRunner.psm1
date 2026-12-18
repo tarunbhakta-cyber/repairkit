@@ -80,8 +80,23 @@ function Invoke-Fix {
         Invoke-ContextCallback $Context 'OnReport'
     }
 
+    $isOnline = {
+        $online = $false
+        try { $online = [bool](& $Context['TestInternet']) } catch { $online = $false }
+        $online
+    }
     try {
         if ($StartStep -gt 0) {
+            # Right after a restart the network can take a while to come back: wait (bounded) before checking.
+            if ($Fix.ContainsKey('NeedsNet') -and $Fix.NeedsNet) {
+                $waitMax = 120
+                if ($Context.ContainsKey('ResumeNetWaitSec') -and $Context['ResumeNetWaitSec'] -is [int]) { $waitMax = [int]$Context['ResumeNetWaitSec'] }
+                $waited = 0
+                while ($waited -lt $waitMax -and -not (& $isOnline)) {
+                    Start-Sleep -Seconds 5
+                    $waited += 5
+                }
+            }
             # Resume: if the fix is already in place, nothing needs to run. A throwing Verify fails the fix.
             $v = Get-CheckHashtable @(& $Fix.Verify $Context)
             if ($null -ne $v) { $lastReport = & $readReport $v }
@@ -114,7 +129,15 @@ function Invoke-Fix {
         }
         if ($Fix.NeedsNet) {
             $testNet = $Context['TestInternet']
-            if (-not (& $testNet)) { return (& $finish 'Skipped' 'No internet connection.') }
+            if (-not (& $testNet)) {
+                # Work already ran before the restart: never report it as not performed.
+                $ran = @(@($PriorSteps | Where-Object { $_ }) | Where-Object { $_.PSObject.Properties['Status'] -and $_.Status -eq 'Completed' }).Count
+                if ($StartStep -gt 0 -and $ran -gt 0) {
+                    if (-not $lastReport) { $lastReport = 'The result could not be checked because the internet connection was not available after the restart.' }
+                    return (& $finish 'Failed' 'No internet connection after restart; the result could not be checked.')
+                }
+                return (& $finish 'Skipped' 'No internet connection.')
+            }
         }
     } catch {
         return (& $finish 'Failed' "Check failed: $($_.Exception.Message)")
@@ -218,8 +241,11 @@ function Invoke-Fix {
         }
     }
     # Nothing ran because the technician declined every step that would have: that is not a failure.
+    # A completed preparatory step (Preparatory = $true, for example repairing a tool the real work needs)
+    # does not count as acting on the problem.
+    $prep = @($steps_ | Where-Object { $_ -is [hashtable] -and $_.ContainsKey('Preparatory') -and $_['Preparatory'] -is [bool] -and $_['Preparatory'] } | ForEach-Object { [string]$_.Name })
     $all = @(@($PriorSteps | Where-Object { $_ }) + $steps.ToArray())
-    $acted = @($all | Where-Object { $_.Status -in 'Completed', 'Failed', 'PendingReboot' }).Count
+    $acted = @($all | Where-Object { $_.Status -in 'Failed', 'PendingReboot' -or ($_.Status -eq 'Completed' -and $prep -notcontains [string]$_.Name) }).Count
     $declined = @($all | Where-Object { $_.Status -eq 'Declined' }).Count
     if ($acted -eq 0 -and $declined -gt 0) { return (& $finish 'Skipped' 'Not approved by technician.') }
     & $finish 'Failed' $lastDetail

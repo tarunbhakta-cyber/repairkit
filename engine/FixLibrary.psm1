@@ -40,6 +40,7 @@ function Test-FixDefinition {
         if (-not ($s['Run'] -is [scriptblock])) { throw "Fix ${id}: step '$($s['Name'])' is missing Run" }
         if ($s.ContainsKey('When') -and -not ($s['When'] -is [scriptblock])) { throw "Fix ${id}: step '$($s['Name'])' When must be a scriptblock" }
         if ($s.ContainsKey('Confirm') -and $null -ne $s['Confirm'] -and -not ($s['Confirm'] -is [bool])) { throw "Fix ${id}: step '$($s['Name'])' Confirm must be a boolean" }
+        if ($s.ContainsKey('Preparatory') -and $null -ne $s['Preparatory'] -and -not ($s['Preparatory'] -is [bool])) { throw "Fix ${id}: step '$($s['Name'])' Preparatory must be a boolean" }
     }
     $defaults = @{ NeedsNet = $false; MayReboot = $false; DiskHeavy = $false; MaxMinutes = 30; DependsOn = @(); Triggers = @() }
     foreach ($k in $defaults.Keys) { if (-not $Fix.ContainsKey($k) -or $null -eq $Fix[$k]) { $Fix[$k] = $defaults[$k] } }
