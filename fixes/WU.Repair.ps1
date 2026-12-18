@@ -87,7 +87,9 @@
             } catch {
                 $err = $_.Exception.Message
                 # Never leave half a reset: put back what was renamed. Nothing is ever deleted.
-                foreach ($pair in $done) { try { Rename-Item -LiteralPath $pair[1] -NewName (Split-Path -Leaf $pair[0]) -ErrorAction Stop } catch { } }
+                $stuck = @()
+                foreach ($pair in $done) { try { Rename-Item -LiteralPath $pair[1] -NewName (Split-Path -Leaf $pair[0]) -ErrorAction Stop } catch { $stuck += "$($pair[1]): $($_.Exception.Message)" } }
+                if ($stuck.Count -gt 0) { $err = "$err Could not put back: $($stuck -join '; ')" }
                 throw "Could not rename the update cache folders: $err"
             }
             foreach ($n in 'cryptsvc', 'bits', 'wuauserv') {

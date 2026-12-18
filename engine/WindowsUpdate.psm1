@@ -326,8 +326,9 @@ function Test-WuPrecondition {
             $status = $b.PSObject.Properties['BatteryStatus']
             $charge = $b.PSObject.Properties['EstimatedChargeRemaining']
             if (-not $status -or -not $charge -or $null -eq $status.Value -or $null -eq $charge.Value) { continue }
-            # BatteryStatus 2 is on AC power; 6-9 are charging states, also on AC.
-            if (@(2, 6, 7, 8, 9) -notcontains [int]$status.Value -and [int]$charge.Value -le $MinBatteryPercent) {
+            # BatteryStatus 2 is on AC power, 3 is fully charged (a plugged-in laptop at 100%; on battery Windows reports 1),
+            # and 6-9 are charging states, also on AC.
+            if (@(2, 3, 6, 7, 8, 9) -notcontains [int]$status.Value -and [int]$charge.Value -le $MinBatteryPercent) {
                 return @{ Ok = $false; Reason = "Battery is at $([int]$charge.Value)%. Connect the charger before installing updates." }
             }
         }

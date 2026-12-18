@@ -227,6 +227,15 @@ Describe 'WU.Repair rungs' {
             $script:renamed[0] | Should -Match '^SoftwareDistribution -> SoftwareDistribution\.bak-\d{14}$'
             $script:renamed[1] | Should -Match '^SoftwareDistribution\.bak-\d{14} -> SoftwareDistribution$'
         }
+        It 'names the folder that could not be put back when the rename-back also fails' {
+            $script:failRename = 'catroot2'
+            Mock Rename-Item {
+                if ($NewName -eq 'SoftwareDistribution') { throw 'Access is denied.' }
+                if ($LiteralPath -like '*\catroot2') { throw 'in use' }
+                $script:renamed.Add("$(Split-Path -Leaf $LiteralPath) -> $NewName")
+            }
+            { & $script:run $script:ctx } | Should -Throw '*Could not put back: *SoftwareDistribution.bak-*Access is denied*'
+        }
         It 'fails when a service does not start again' {
             $script:startTo.wuauserv = 'Stopped'
             { & $script:run $script:ctx } | Should -Throw '*wuauserv service did not start*'

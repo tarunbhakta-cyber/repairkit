@@ -247,8 +247,16 @@ Describe 'Test-WuPrecondition' {
             $script:bs = $st
             (Test-WuPrecondition).Ok | Should -BeTrue
         }
-        Mock Get-CimInstance -ModuleName WindowsUpdate -ParameterFilter { $ClassName -eq 'Win32_Battery' } { [pscustomobject]@{ BatteryStatus = 3; EstimatedChargeRemaining = 20 } }
+        Mock Get-CimInstance -ModuleName WindowsUpdate -ParameterFilter { $ClassName -eq 'Win32_Battery' } { [pscustomobject]@{ BatteryStatus = 1; EstimatedChargeRemaining = 20 } }
         (Test-WuPrecondition).Ok | Should -BeFalse
+    }
+    It 'counts Fully Charged (3) as on AC power, so a plugged-in laptop at 100% passes a 100% minimum' {
+        Mock Get-CimInstance -ModuleName WindowsUpdate -ParameterFilter { $ClassName -eq 'Win32_Battery' } { [pscustomobject]@{ BatteryStatus = 3; EstimatedChargeRemaining = 100 } }
+        (Test-WuPrecondition -MinBatteryPercent 100).Ok | Should -BeTrue
+    }
+    It 'still blocks a discharging battery at 100% against a 100% minimum' {
+        Mock Get-CimInstance -ModuleName WindowsUpdate -ParameterFilter { $ClassName -eq 'Win32_Battery' } { [pscustomobject]@{ BatteryStatus = 1; EstimatedChargeRemaining = 100 } }
+        (Test-WuPrecondition -MinBatteryPercent 100).Ok | Should -BeFalse
     }
     It 'blocks when the system drive has under 10 GB free' {
         Mock Get-CimInstance -ModuleName WindowsUpdate -ParameterFilter { $ClassName -eq 'Win32_LogicalDisk' } { [pscustomobject]@{ DeviceID = 'C:'; FreeSpace = [uint64]4GB } }
