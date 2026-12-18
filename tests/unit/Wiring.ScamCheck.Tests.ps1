@@ -1,6 +1,8 @@
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\Common.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..\..\engine\FixLibrary.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\RemoteAccess.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\ScamSigns.psm1') -Force
     $script:root = Join-Path $PSScriptRoot '..\..'
     $script:lib = @(Get-FixLibrary -Path (Join-Path $script:root 'fixes'))
     $script:c = Get-Content -LiteralPath (Join-Path $script:root 'RepairKit-Console.ps1') -Raw
@@ -35,7 +37,7 @@ Describe 'Console wiring for the scam check' {
         $m.Groups[1].Value | Should -Match '(?s)Analyze-RepairDiagnostics.*Invoke-ScamScan -SessionDirectory \$session\.Directory'
         $m.Groups[1].Value | Should -Match '(?s)try \{\s*\$scam = Invoke-ScamScan.*\} catch \{'
         $m.Groups[1].Value | Should -Match "type = 'scam-scan'"
-        $m.Groups[1].Value | Should -Match 'ForegroundColor Red'
+        $m.Groups[1].Value | Should -Match "bannerColor = 'Red'"
         $m.Groups[1].Value | Should -Match '\$findings \+= \[pscustomobject\]@\{ Key = \$k'
     }
     It 'puts Security fixes first' {
@@ -46,5 +48,35 @@ Describe 'Console wiring for the scam check' {
         $d.Groups[1].Value | Should -Match 'Unattended = \[bool\]\$Yes'
         $r = [regex]::Match($script:c, '(?s)\n    \$context = @\{(.*?)\n    \}')
         $r.Groups[1].Value | Should -Match 'Unattended = \[bool\]\$Yes'
+    }
+}
+
+Describe 'Scam scan log record' {
+    It 'holds rule ids and counts only, never paths, SIDs, addresses or hosts values' {
+        $scan = [pscustomobject]@{
+            Alert = $true
+            Tools = @([pscustomobject]@{ Id = 'anydesk'; Name = 'AnyDesk'; Evidence = @('C:\Users\Jane Doe\Downloads\AnyDesk.exe') })
+            Signs = @(
+                [pscustomobject]@{ Key = 'hosts|C:\Windows\System32\drivers\etc\hosts:12'; Rule = 'hosts'; Severity = 'Warn'; Evidence = '10.1.2.3 bank.example.com' },
+                [pscustomobject]@{ Key = 'recent-admin|S-1-5-21-1-2-3-1001'; Rule = 'recent-admin'; Severity = 'Warn'; Evidence = 'S-1-5-21-1-2-3-1001' },
+                [pscustomobject]@{ Key = 'recent-install|Jane'; Rule = 'recent-install'; Severity = 'Info'; Evidence = 'x' })
+        }
+        $rec = New-ScamScanLogRecord -Scan $scan
+        $json = ConvertTo-Json -InputObject $rec -Depth 4
+        $json | Should -Not -Match '(?i)[A-Z]:\\|Jane|S-1-5|10\.1\.2\.3|example\.com|\|'
+        @($rec.signs) | Should -Be @('hosts', 'recent-admin', 'recent-install')
+        @($rec.tools) | Should -Be @('anydesk')
+        $rec.signCount | Should -Be 3
+        $rec.warnCount | Should -Be 2
+        $rec.alert | Should -BeTrue
+    }
+    It 'never logs the exception message when the scan fails' {
+        $m = [regex]::Match($script:c, '(?s)\} catch \{\s*Write-Host "Remote access check could not run.*?\n        \}')
+        $m.Success | Should -BeTrue
+        $m.Value | Should -Not -Match 'Write-ActionLog[^\n]*Exception\.Message'
+    }
+    It 'shows recent-install-only lines in Yellow without the all-clear line' {
+        $script:c | Should -Match 'if \(-not \$scam\.Alert\) \{ \$bannerColor = ''Yellow'' \}'
+        $script:c | Should -Match 'if \(-not \$scam\.Alert -and @\(\$scam\.Banner\)\.Count -eq 0\)'
     }
 }

@@ -226,7 +226,8 @@ function Write-CustomerReport {
         if ($note) { $attention.Add("$($r.Title): $note") }
     }
 
-    $scamSection = Get-RemoteAccessReportSection -Session $Session
+    $scamSection = $null
+    try { $scamSection = Get-RemoteAccessReportSection -Session $Session } catch { $scamSection = $null }
     if ($scamSection) { foreach ($a in @($scamSection.Recommendations)) { $attention.Add([string]$a) } }
     $showScam = $scamSection -and (@($scamSection.Tools).Count -gt 0 -or @($scamSection.Done).Count -gt 0)
 

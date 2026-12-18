@@ -320,3 +320,16 @@ Describe 'Remote access check section' {
         (Get-Section (New-ScamSession -Tools @($script:anyTool) -Remote $remote)).Tools[0].Status | Should -Be 'Not removed'
     }
 }
+
+Describe 'Remote access check section with odd files' {
+    It 'never breaks the report when scam-check.json holds an array for items' {
+        $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        Set-Content -LiteralPath (Join-Path $dir 'scam-check.json') -Value '{ "asked": true, "items": [1, 2, "x"] }' -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $dir 'scam-scan.json') -Value '[1, 2]' -Encoding UTF8
+        $s = New-ReportSession
+        $s | Add-Member -NotePropertyName Directory -NotePropertyValue $dir
+        $s.CustomerReportPath = $null
+        { Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder (Split-Path $dir) } | Should -Not -Throw
+    }
+}

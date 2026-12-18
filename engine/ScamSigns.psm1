@@ -760,6 +760,21 @@ function Format-ScamBanner {
     $bar
 }
 
+# Log record for the session action log: rule ids and counts only. Sign keys and evidence carry paths, SIDs and settings, so they never go in it.
+function New-ScamScanLogRecord {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Scan)
+    $signs = @(@($Scan.Signs) | Where-Object { $_ })
+    @{
+        type = 'scam-scan'
+        alert = [bool]$Scan.Alert
+        tools = @(@($Scan.Tools) | Where-Object { $_ } | ForEach-Object { [string]$_.Id })
+        signs = @($signs | ForEach-Object { [string]$_.Rule })
+        signCount = $signs.Count
+        warnCount = @($signs | Where-Object { $_.Severity -eq 'Warn' }).Count
+    }
+}
+
 function Invoke-ScamScan {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SessionDirectory, $Catalog = $null, [int]$Days = 30)
@@ -1127,4 +1142,4 @@ function Test-ScamSignsResolved {
     @{ Passed = ($failed.Count -eq 0) -and ($approved.Count -gt 0 -or $actionable.Count -eq 0); Detail = ($parts -join ' '); Report = $report }
 }
 
-Export-ModuleMember -Function Test-ScamPhone, Test-ScamLocalAdsiPath, Find-ScamSupportSnippet, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, Invoke-ScamScan, Get-ScamSnapshotItem, Read-ScamCheckState, Save-ScamCheckState, Get-ScamActionQuestion, Get-ScamCurrentSid, Assert-ScamAccountDisableSafe, Disable-ScamHostsLine, Get-ScamFirewallRuleDetail, Remove-ScamFirewallRule, Invoke-ScamAction, Invoke-ScamSignAction, Test-ScamSignsResolved
+Export-ModuleMember -Function Test-ScamPhone, Test-ScamLocalAdsiPath, Find-ScamSupportSnippet, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, New-ScamScanLogRecord, Invoke-ScamScan, Get-ScamSnapshotItem, Read-ScamCheckState, Save-ScamCheckState, Get-ScamActionQuestion, Get-ScamCurrentSid, Assert-ScamAccountDisableSafe, Disable-ScamHostsLine, Get-ScamFirewallRuleDetail, Remove-ScamFirewallRule, Invoke-ScamAction, Invoke-ScamSignAction, Test-ScamSignsResolved

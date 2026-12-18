@@ -184,13 +184,16 @@ try {
         # Remote access and scam check (live, read-only). An error here never stops the session.
         try {
             $scam = Invoke-ScamScan -SessionDirectory $session.Directory
-            Write-ActionLog -Session $session -Record @{ type = 'scam-scan'; alert = [bool]$scam.Alert; tools = @($scam.Tools | ForEach-Object { [string]$_.Id }); signs = @($scam.Signs | ForEach-Object { [string]$_.Key }) }
-            foreach ($line in @($scam.Banner)) { Write-Host $line -ForegroundColor Red }
-            if (-not $scam.Alert) { Write-Host 'Remote access check: nothing suspicious found.' -ForegroundColor Green }
+            $bannerColor = 'Red'
+            if (-not $scam.Alert) { $bannerColor = 'Yellow' }
+            foreach ($line in @($scam.Banner)) { Write-Host $line -ForegroundColor $bannerColor }
+            if (-not $scam.Alert -and @($scam.Banner).Count -eq 0) { Write-Host 'Remote access check: nothing suspicious found.' -ForegroundColor Green }
             foreach ($k in @($scam.FindingKeys)) { $findings += [pscustomobject]@{ Key = $k; Cause = 'Remote access / scam'; Score = 0; Text = $k } }
+            # Only rule ids and counts are logged; a locked log never hides the banner or the findings.
+            try { Write-ActionLog -Session $session -Record (New-ScamScanLogRecord -Scan $scam) } catch { $null = $_ }
         } catch {
             Write-Host "Remote access check could not run: $($_.Exception.Message)" -ForegroundColor Yellow
-            try { Write-ActionLog -Session $session -Record @{ type = 'scam-scan'; error = [string]$_.Exception.Message } } catch { $null = $_ }
+            try { Write-ActionLog -Session $session -Record @{ type = 'scam-scan'; error = 'scan failed'; exception = $_.Exception.GetType().Name } } catch { $null = $_ }
         }
     }
 
