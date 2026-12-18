@@ -317,7 +317,7 @@ function Get-RaUserProfile {
     param()
     foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue)) {
         $sid = [string]$k.PSChildName
-        if ($sid -notmatch '^S-1-5-21-[\d-]+$') { continue }
+        if ($sid -notmatch '^S-1-(5-21|12-1)-[\d-]+$') { continue }
         $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
         $x = $null
         if ($p) { $x = $p.PSObject.Properties['ProfileImagePath'] }
@@ -1132,4 +1132,4 @@ function Test-RemoteToolsRemoved {
     @{ Passed = ($approved.Count -gt 0 -and $left.Count -eq 0); Detail = ($parts -join ' '); Report = $report }
 }
 
-Export-ModuleMember -Function Get-RemoteToolCatalogPath, Read-RemoteToolCatalog, Test-RaLike, Get-RaSignerName, Find-RemoteToolMatch, Split-RaCommandLine, Clear-RaFactsCache, Get-RaFileFacts, Get-RaCachedFacts, Get-RaService, Get-RaProcess, Get-RaScheduledTask, Get-RaStartupEntry, Get-RaUserProfile, Get-RaUserFolder, Get-RaPortableCandidate, Find-RemoteAccessHit, Get-RemoteAccessTool, Format-RemoteAccessTool, Read-RemoteAccessState, Save-RemoteAccessState, Move-ItemToQuarantine, ConvertTo-RaArgumentList, Get-RaUninstallCommand, Stop-RaToolProcess, Stop-RaToolService, Remove-RemoteTool, Invoke-RemoteToolRemoval, Test-RemoteToolsRemoved, Get-RaMsiProductName
+Export-ModuleMember -Function Get-RemoteToolCatalogPath, Read-RemoteToolCatalog, Test-RaLike, Get-RaSignerName, Find-RemoteToolMatch, Split-RaCommandLine, Clear-RaFactsCache, Get-RaFileFacts, Get-RaCachedFacts, Get-RaService, Get-RaProcess, Get-RaScheduledTask, Get-RaStartupEntry, Get-RaUserProfile, Get-RaUserFolder, Get-RaPortableCandidate, Find-RemoteAccessHit, Get-RemoteAccessTool, Format-RemoteAccessTool, Read-RemoteAccessState, Save-RemoteAccessState, Move-ItemToQuarantine, ConvertTo-RaArgumentList, Get-RaUninstallCommand, Stop-RaToolProcess, Stop-RaToolService, Remove-RemoteTool, Invoke-RemoteToolRemoval, Test-RemoteToolsRemoved, Get-RaMsiProductName, Get-RaTrustVerdict, Get-RaTrustRoot

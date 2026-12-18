@@ -2,8 +2,10 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1')
 Import-Module (Join-Path $PSScriptRoot 'RemoteAccess.psm1')
 
-# Ruling 35: North American numbers, and international numbers that start with +.
-$script:PhonePattern = '(?<!\d)(?:\+?1[\s.\-]?)?\(?[2-9]\d{2}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}(?!\d)|(?<![\w+])\+\d{1,3}[\s.\-]?\(?\d{1,4}\)?(?:[\s.\-]?\d{2,4}){2,4}(?!\d)'
+# Ruling 35 (tightened): a phone number needs phone-like grouping. North American: (800) 555-1234, 800-555-1234, 1-800-555-1234, +1 800 555 1234.
+# International: starts with + and has separators between groups. Bare digit runs (2147483647, =+1000000000) and version numbers do not match.
+$script:PhonePattern = '(?<![\w.])(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]?\d{4}(?![\w])|(?<![\w+])\+\d{1,3}[\s.\-]\(?\d{1,4}\)?[\s.\-]\d{2,4}(?:[\s.\-]\d{2,4}){1,3}(?!\d)'
+$script:SupportWordPattern = '(?i)support|help\s*desk|microsoft|windows'
 
 # Customer text once an action is done (spec E: plain words).
 $script:DoneText = @{
@@ -54,17 +56,39 @@ function Test-ScamCloudOnly {
 
 # ---- Data sources (read-only) ----
 
+# Fallback when Get-LocalGroupMember fails (it breaks on some PCs with orphaned or domain members): ADSI. Returns { Sid; Local }.
+function Get-ScamAdsiAdminMember {
+    [CmdletBinding()]
+    param()
+    $group = [ADSI]'WinNT://./Administrators,group'
+    foreach ($m in @($group.Invoke('Members'))) {
+        $o = [ADSI]$m
+        $sid = (New-Object Security.Principal.SecurityIdentifier(([byte[]]$o.InvokeGet('objectSid')), 0)).Value
+        $path = [string]$o.Path
+        $local = ([string]$o.SchemaClassName -eq 'User') -and ($path -match ('^WinNT://' + [regex]::Escape([string]$env:COMPUTERNAME) + '/[^/]+$'))
+        [pscustomobject]@{ Sid = $sid; Local = [bool]$local }
+    }
+}
+
 function Get-ScamAdminData {
     [CmdletBinding()]
     param()
-    $members = @()
-    try { $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop) } catch { $members = @() }
+    $members = $null
+    $first = ''
+    try {
+        $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object {
+            [pscustomobject]@{ Sid = [string]$_.SID; Local = (([string]$_.PrincipalSource -eq 'Local') -and ([string]$_.ObjectClass -eq 'User')) }
+        })
+    } catch { $first = $_.Exception.Message }
+    if ($null -eq $members) {
+        try { $members = @(Get-ScamAdsiAdminMember) }
+        catch { throw "Could not read the Administrators group (Get-LocalGroupMember: $first; ADSI: $($_.Exception.Message))" }
+    }
     foreach ($m in $members) {
-        if ([string]$m.PrincipalSource -ne 'Local' -or [string]$m.ObjectClass -ne 'User') { continue }
-        $sid = [string]$m.SID
+        if (-not $m.Local) { continue }
         $u = $null
-        try { $u = Get-LocalUser -SID $sid -ErrorAction Stop } catch { continue }
-        [pscustomobject]@{ Name = [string]$u.Name; Sid = $sid; Enabled = [bool]$u.Enabled; PasswordLastSet = $u.PasswordLastSet; LastLogon = $u.LastLogon }
+        try { $u = Get-LocalUser -SID $m.Sid -ErrorAction Stop } catch { continue }
+        [pscustomobject]@{ Name = [string]$u.Name; Sid = [string]$m.Sid; Enabled = [bool]$u.Enabled; PasswordLastSet = $u.PasswordLastSet; LastLogon = $u.LastLogon }
     }
 }
 
@@ -146,7 +170,7 @@ function Get-ScamBitLockerData {
     } catch { $on = @() }
     $evt = $null
     try {
-        $first = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-BitLocker/BitLocker Management'; StartTime = (Get-Date).AddDays(-$Days) } -MaxEvents 200 -ErrorAction Stop | Sort-Object TimeCreated | Select-Object -First 1)
+        $first = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-BitLocker/BitLocker Management'; StartTime = (Get-Date).AddDays(-$Days) } -Oldest -MaxEvents 1 -ErrorAction Stop)
         if ($first.Count -gt 0) { $evt = [pscustomobject]@{ Id = [int]$first[0].Id; Time = $first[0].TimeCreated } }
     } catch { $evt = $null }
     [pscustomobject]@{ ProtectedDrives = $on; FirstEvent = $evt }
@@ -231,12 +255,21 @@ function Get-ScamHostsData {
 function Get-ScamProxyData {
     [CmdletBinding()]
     param()
+    $domain = $false
+    try { $domain = [bool](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).PartOfDomain } catch { $domain = $false }
+    $polSub = 'Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings'
+    $machinePolicy = [bool](Get-Item -LiteralPath "HKLM:\$polSub" -ErrorAction SilentlyContinue)
+    $perUser = $null -ne (Get-ScamRegistryValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings' 'ProxySettingsPerUser')
     foreach ($sid in @(Get-LoadedUserSid)) {
         $k = "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
         $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
         if (-not $p) { continue }
         $get = { param($n) $x = $p.PSObject.Properties[$n]; if ($x -and $null -ne $x.Value) { $x.Value } else { $null } }
-        [pscustomobject]@{ Sid = $sid; KeyPath = $k; ProxyEnable = (& $get 'ProxyEnable'); ProxyServer = [string](& $get 'ProxyServer'); AutoConfigURL = [string](& $get 'AutoConfigURL') }
+        $userPolicy = [bool](Get-Item -LiteralPath "Registry::HKEY_USERS\$sid\$polSub" -ErrorAction SilentlyContinue)
+        [pscustomobject]@{
+            Sid = $sid; KeyPath = $k; ProxyEnable = (& $get 'ProxyEnable'); ProxyServer = [string](& $get 'ProxyServer'); AutoConfigURL = [string](& $get 'AutoConfigURL')
+            PolicyPresent = ($machinePolicy -or $userPolicy); PerUserPolicy = $perUser; PartOfDomain = $domain
+        }
     }
 }
 
@@ -297,17 +330,31 @@ function Get-ScamRecentAdmin {
     }
 }
 
+function Get-ScamProp {
+    param($Object, [string]$Name)
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { return $Object.PSObject.Properties[$Name].Value }
+    $null
+}
+
 function Get-ScamRemoteSetting {
     [CmdletBinding()]
     param()
     $d = Get-ScamRemoteSettingData
-    if ($d.DenyTsPolicy -eq 0) {
-        New-ScamSign -Rule 'rdp-policy' -Category 'Accounts' -Severity 'Warn' -Title 'Remote Desktop is turned on by a policy' -Evidence 'Policies\...\Terminal Services fDenyTSConnections = 0. Review the policy by hand.' -Target 'policy'
-    } elseif ($d.DenyTs -eq 0 -and [string]$d.EditionId -notlike 'Core*') {
-        New-ScamSign -Rule 'rdp' -Category 'Accounts' -Severity 'Warn' -Title 'Remote Desktop is turned on' -Evidence 'Control\Terminal Server fDenyTSConnections = 0.' -Action 'DisableRdp' -Target 'rdp'
+    $isHome = [string]$d.EditionId -like 'Core*'
+    # A policy value, when present, is authoritative over the plain setting.
+    if (-not $isHome) {
+        if ($null -ne $d.DenyTsPolicy) {
+            if ($d.DenyTsPolicy -eq 0) {
+                New-ScamSign -Rule 'rdp-policy' -Category 'Accounts' -Severity 'Warn' -Title 'Remote Desktop is turned on by a policy' -Evidence 'Policies\...\Terminal Services fDenyTSConnections = 0. Review the policy by hand.' -Target 'policy'
+            }
+        } elseif ($d.DenyTs -eq 0) {
+            New-ScamSign -Rule 'rdp' -Category 'Accounts' -Severity 'Warn' -Title 'Remote Desktop is turned on' -Evidence 'Control\Terminal Server fDenyTSConnections = 0.' -Action 'DisableRdp' -Target 'rdp'
+        }
     }
-    if ($d.AllowHelpPolicy -eq 1) {
-        New-ScamSign -Rule 'remote-assistance-policy' -Category 'Accounts' -Severity 'Info' -Title 'Remote Assistance is turned on by a policy' -Evidence 'Policies\...\Terminal Services fAllowToGetHelp = 1.' -Target 'policy'
+    if ($null -ne $d.AllowHelpPolicy) {
+        if ($d.AllowHelpPolicy -eq 1) {
+            New-ScamSign -Rule 'remote-assistance-policy' -Category 'Accounts' -Severity 'Info' -Title 'Remote Assistance is turned on by a policy' -Evidence 'Policies\...\Terminal Services fAllowToGetHelp = 1.' -Target 'policy'
+        }
     } elseif ($d.AllowHelp -eq 1) {
         New-ScamSign -Rule 'remote-assistance' -Category 'Accounts' -Severity 'Info' -Title 'Remote Assistance is turned on' -Evidence 'Control\Remote Assistance fAllowToGetHelp = 1 (the Windows default on many PCs).' -Action 'DisableRemoteAssistance' -Target 'ra'
     }
@@ -320,7 +367,12 @@ function Get-ScamFirewallRule {
         if (-not $r -or [string]$r.Group -like '@*') { continue }
         $m = $null
         if ($r.Program) { $m = Find-RemoteToolMatch -Catalog $Catalog -FileName (Split-Path -Leaf ([string]$r.Program)) }
-        if ($m -and $m.Tool.Trusted) { continue }
+        # The shop tool is skipped only when its program is proven (Program Files\Kaseya, or a valid Kaseya signature); a look-alike is a remote tool.
+        if ($m -and $m.Tool.Trusted) {
+            $prog = [string]$r.Program
+            $facts = Get-RaCachedFacts -Path $prog
+            if ((Get-RaTrustVerdict -Tool $m.Tool -Facts $facts -Path $prog -TrustRoots @(Get-RaTrustRoot)) -eq 'Proven') { continue }
+        }
         if ($m) {
             New-ScamSign -Rule 'firewall-rule' -Category 'Accounts' -Severity 'Warn' -Title "Firewall opening for $($m.Tool.Name)" -Evidence "Inbound allow rule '$($r.DisplayName)' ($($r.Name)) for $($r.Program)." -Action 'RemoveFirewallRule' -Target ([string]$r.Name)
             continue
@@ -338,7 +390,7 @@ function Get-ScamBitLocker {
     $d = Get-ScamBitLockerData -Days $Days
     if (@($d.ProtectedDrives).Count -eq 0 -or $null -eq $d.FirstEvent) { return }
     $evidence = ('BitLocker protection is on for {0}. Earliest BitLocker Management event in the last {1} days: id {2} at {3}. Ask the customer whether they turned it on, and with them confirm the recovery key is in their Microsoft account (aka.ms/myrecoverykey) before any restart into recovery or reset. Keys were not read.' -f (@($d.ProtectedDrives) -join ', '), $Days, $d.FirstEvent.Id, $d.FirstEvent.Time.ToString('yyyy-MM-dd HH:mm'))
-    New-ScamSign -Rule 'bitlocker-recent' -Category 'LockOut' -Severity 'Warn' -Title 'Drive encryption was turned on recently' -Evidence $evidence -Target 'bitlocker' -ReportText 'Drive encryption (BitLocker) was turned on recently. If you did not turn it on yourself, make sure your recovery key is saved in your Microsoft account before the computer is reset or repaired again.'
+    New-ScamSign -Rule 'bitlocker-recent' -Category 'LockOut' -Severity 'Warn' -Title 'BitLocker activity was logged recently' -Evidence $evidence -Target 'bitlocker' -ReportText 'If drive encryption was turned on without you knowing, someone may have tried to lock you out of your files. Keep your recovery key safe and ask us before restarting if you are unsure.'
 }
 
 function Get-ScamLegalNotice {
@@ -350,45 +402,155 @@ function Get-ScamLegalNotice {
     }
 }
 
+# Text of a support file ready to judge: script and style blocks are removed from web pages.
+function ConvertTo-ScamFileText {
+    param([string]$Name, [string]$Text)
+    if ($Name -match '(?i)\.html?$') { $Text = [regex]::Replace($Text, '(?is)<(script|style)\b.*?</\1\s*>', ' ') }
+    $Text
+}
+
+# A support word and a phone number within 100 characters of each other. Returns the snippet (at most 120 characters), or ''.
+function Find-ScamSupportSnippet {
+    param([AllowEmptyString()][string]$Text, [int]$MaxGap = 100)
+    if (-not $Text) { return '' }
+    $kws = @([regex]::Matches($Text, $script:SupportWordPattern) | Select-Object -First 50)
+    $phs = @([regex]::Matches($Text, $script:PhonePattern) | Select-Object -First 50)
+    foreach ($k in $kws) {
+        foreach ($p in $phs) {
+            $gap = 0
+            if ($p.Index -ge ($k.Index + $k.Length)) { $gap = $p.Index - ($k.Index + $k.Length) }
+            elseif ($k.Index -ge ($p.Index + $p.Length)) { $gap = $k.Index - ($p.Index + $p.Length) }
+            if ($gap -gt $MaxGap) { continue }
+            $start = [math]::Min($k.Index, $p.Index)
+            $end = [math]::Max($k.Index + $k.Length, $p.Index + $p.Length)
+            $len = [math]::Min($end - $start, 120)
+            return (([regex]::Replace($Text.Substring($start, $len), '[\s\x00-\x1f]+', ' ')).Trim())
+        }
+    }
+    ''
+}
+
 function Get-ScamSupportFile {
     [CmdletBinding()]
     param()
     foreach ($f in @(Get-ScamSupportFileData)) {
         if (-not $f) { continue }
-        $all = "$($f.Name) $($f.Text)"
-        if ($all -notmatch '(?i)support|help\s*desk|microsoft|windows' -or -not (Test-ScamPhone $all)) { continue }
-        New-ScamSign -Rule 'support-file' -Category 'FakeSupport' -Severity 'Warn' -Title "Possible fake support file '$($f.Name)'" -Evidence "$($f.Path) mentions support, Microsoft or Windows together with a phone number." -Action 'QuarantineFile' -Target ([string]$f.Path)
+        $snippet = Find-ScamSupportSnippet ("$($f.Name) " + (ConvertTo-ScamFileText -Name ([string]$f.Name) -Text ([string]$f.Text)))
+        if (-not $snippet) { continue }
+        New-ScamSign -Rule 'support-file' -Category 'FakeSupport' -Severity 'Warn' -Title "Possible fake support file '$($f.Name)'" -Evidence "$($f.Path) mentions support, Microsoft or Windows next to a phone number: '$snippet'" -Action 'QuarantineFile' -Target ([string]$f.Path)
     }
+}
+
+# Host name and path tokens of a URL (or of plain text when it is not a URL).
+function Get-ScamUrlParts {
+    param([string]$Value)
+    $u = $null
+    $v = $Value.Trim()
+    if ($v -notmatch '^[a-z][a-z0-9+.\-]*://') { $v = "http://$v" }
+    try { $u = [Uri]$v } catch { $u = $null }
+    if ($null -eq $u -or -not $u.Host) { return [pscustomobject]@{ Host = ''; Tokens = @(($Value.ToLowerInvariant() -split '[^a-z0-9]+') | Where-Object { $_ }) } }
+    $h = $u.Host.ToLowerInvariant()
+    $tokens = @((($h + ' ' + $u.AbsolutePath.ToLowerInvariant()) -split '[^a-z0-9]+') | Where-Object { $_ })
+    [pscustomobject]@{ Host = $h; Tokens = $tokens }
+}
+
+function Test-ScamFirstParty {
+    param([string]$HostName)
+    foreach ($d in 'microsoft.com', 'google.com', 'bing.com', 'msn.com') {
+        if ($HostName -eq $d -or $HostName.EndsWith(".$d")) { return $true }
+    }
+    $false
+}
+
+# True when whole words of a host and path look like fake tech support. 'help' needs a companion word; 'tech' alone is not enough.
+function Test-ScamSupportTokens {
+    param([string[]]$Tokens)
+    $t = @($Tokens)
+    foreach ($w in 'support', 'helpdesk', 'techsupport', 'alert', 'virus', 'warning') { if ($t -contains $w) { return $true } }
+    if (($t -contains 'help') -and ($t -contains 'desk')) { return $true }
+    if (($t -contains 'tech') -and ($t -contains 'support')) { return $true }
+    if (($t -contains 'help') -and (@($t | Where-Object { $_ -in 'windows', 'microsoft', 'pc', 'computer', 'fix' }).Count -gt 0)) { return $true }
+    $false
 }
 
 function Get-ScamBrowserPolicy {
     [CmdletBinding()]
     param()
+    $official = 'edge.microsoft.com', 'clients2.google.com'
     foreach ($p in @(Get-ScamBrowserPolicyData)) {
         if (-not $p) { continue }
-        $warn = ([string]$p.Value -match '(?i)support|help|tech|fix|microsoft|windows|secur') -or (Test-ScamPhone ([string]$p.Value))
+        $value = [string]$p.Value
+        $warn = $false
+        if ([string]$p.Name -eq 'ExtensionInstallForcelist') {
+            # id;update-url. The official store hosts are ignored; any other host is graded.
+            $url = ''
+            if ($value -match ';(.+)$') { $url = $Matches[1].Trim() }
+            if ($url) {
+                $parts = Get-ScamUrlParts $url
+                if ($official -notcontains $parts.Host -and -not (Test-ScamFirstParty $parts.Host)) {
+                    $warn = (Test-ScamSupportTokens $parts.Tokens) -or (Test-ScamPhone $url)
+                }
+            }
+        } else {
+            $parts = Get-ScamUrlParts $value
+            if ($parts.Host -and (Test-ScamFirstParty $parts.Host)) { $warn = $false }
+            else { $warn = (Test-ScamSupportTokens $parts.Tokens) -or (Test-ScamPhone $value) }
+        }
         $sev = 'Info'
         $text = ''
         if ($warn) {
             $sev = 'Warn'
             $text = 'Your web browser has a start page, search setting or add-on that was forced by a setting. Have it reviewed if you did not set it up.'
         }
-        New-ScamSign -Rule 'browser-policy' -Category 'FakeSupport' -Severity $sev -Title "$($p.Browser) policy $($p.Name)" -Evidence "$($p.Path) ($($p.Scope)): $($p.Name) = $($p.Value). Report only." -Target "$($p.Path)|$($p.Name)|$($p.Value)" -ReportText $text
+        New-ScamSign -Rule 'browser-policy' -Category 'FakeSupport' -Severity $sev -Title "$($p.Browser) policy $($p.Name)" -Evidence "$($p.Path) ($($p.Scope)): $($p.Name) = $value. Report only." -Target "$($p.Path)|$($p.Name)|$value" -ReportText $text
     }
+}
+
+# Security and update names (whole labels, or a known suffix). Bank names: known bank labels only, never a substring.
+$script:SecurityLabels = 'windowsupdate', 'defender', 'windowsdefender', 'smartscreen', 'mcafee', 'norton', 'symantec', 'avast', 'avg', 'kaspersky', 'eset', 'bitdefender', 'malwarebytes', 'sophos', 'trendmicro', 'webroot'
+$script:SecuritySuffixes = 'update.microsoft.com', 'download.microsoft.com', 'windowsupdate.com'
+$script:BankLabels = 'chase', 'wellsfargo', 'bankofamerica', 'citibank', 'capitalone', 'usbank', 'pnc', 'hsbc', 'barclays', 'lloyds', 'natwest', 'paypal'
+
+function Test-ScamHostName {
+    param([string]$Name, [string[]]$Labels, [string[]]$Suffixes = @())
+    $n = $Name.ToLowerInvariant().TrimEnd('.')
+    foreach ($s in $Suffixes) { if ($n -eq $s -or $n.EndsWith(".$s")) { return $true } }
+    foreach ($l in ($n -split '\.')) { if ($Labels -contains $l) { return $true } }
+    $false
 }
 
 function Get-ScamHostsEntry {
     [CmdletBinding()]
-    param()
-    $domains = '(?i)(^|\.)(microsoft|windows|windowsupdate|live|office|office365|msn|bing|outlook|google|gmail|apple|icloud|paypal|amazon|[a-z0-9-]*bank[a-z0-9-]*|chase|wellsfargo|citi|capitalone|norton|mcafee|avast|avg|kaspersky|eset|bitdefender|malwarebytes|sophos|trendmicro|avira|webroot)\.'
+    param([int]$MaxSigns = 20)
+    $skipNames = 'localhost', 'localhost.localdomain', 'broadcasthost', 'local', 'ip6-localhost', 'ip6-loopback'
+    $signs = New-Object System.Collections.Generic.List[object]
     foreach ($line in @(Get-ScamHostsData)) {
         $t = ([string]$line).Trim()
         if (-not $t -or $t.StartsWith('#')) { continue }
         $parts = @((($t -split '#', 2)[0]).Trim() -split '\s+' | Where-Object { $_ })
         if ($parts.Count -lt 2) { continue }
-        $names = @($parts[1..($parts.Count - 1)] | Where-Object { $_ -match $domains })
+        $ip = $parts[0]
+        $names = @($parts[1..($parts.Count - 1)] | Where-Object { $skipNames -notcontains $_.ToLowerInvariant() -and $_ -match '\.' -and $_ -notmatch '(?i)\.(local|home|lan|localdomain|internal|localhost|test|corp)$' })
         if ($names.Count -eq 0) { continue }
-        New-ScamSign -Rule 'hosts' -Category 'FakeSupport' -Severity 'Warn' -Title "Hosts file redirects $($names -join ', ')" -Evidence "hosts line: $t" -Action 'RemoveHostsEntry' -Target $t
+        $blocking = ($ip -match '^(0\.0\.0\.0|127\.\d+\.\d+\.\d+|::1?)$')
+        $sec = @($names | Where-Object { Test-ScamHostName -Name $_ -Labels $script:SecurityLabels -Suffixes $script:SecuritySuffixes })
+        $bank = @($names | Where-Object { Test-ScamHostName -Name $_ -Labels $script:BankLabels })
+        $warn = ($sec.Count -gt 0) -or ((-not $blocking) -and ($bank.Count -gt 0))
+        if ($warn) {
+            $kind = 'redirects'
+            if ($blocking) { $kind = 'blocks' }
+            $signs.Add((New-ScamSign -Rule 'hosts' -Category 'FakeSupport' -Severity 'Warn' -Title "Hosts file $kind $(@($sec + $bank) -join ', ')" -Evidence "hosts line: $t" -Action 'RemoveHostsEntry' -Target $t))
+        } else {
+            $kind = 'redirects'
+            if ($blocking) { $kind = 'blocks' }
+            $signs.Add((New-ScamSign -Rule 'hosts' -Category 'FakeSupport' -Severity 'Info' -Title "Hosts file $kind $($names -join ', ')" -Evidence "hosts line: $t. Report only." -Target $t))
+        }
+    }
+    $ordered = @(@($signs | Where-Object { $_.Severity -eq 'Warn' }) + @($signs | Where-Object { $_.Severity -eq 'Info' }))
+    $ordered | Select-Object -First $MaxSigns
+    if ($ordered.Count -gt $MaxSigns) {
+        $more = $ordered.Count - $MaxSigns
+        New-ScamSign -Rule 'hosts' -Category 'FakeSupport' -Severity 'Info' -Title "$more more hosts entries not listed" -Evidence "$more more hosts entries were found; open the hosts file to see them." -Target 'more'
     }
 }
 
@@ -401,6 +563,15 @@ function Get-ScamProxy {
         if ($p.ProxyEnable -eq 1 -and $p.ProxyServer) { $parts += "manual proxy $($p.ProxyServer)" }
         if ($p.AutoConfigURL) { $parts += "proxy script $($p.AutoConfigURL)" }
         if ($parts.Count -eq 0) { continue }
+        # Policy, per-machine proxy or a domain: usually a work network, so never offered for removal.
+        $managed = @()
+        if (Get-ScamProp $p 'PolicyPresent') { $managed += 'an Internet Settings policy exists' }
+        if (Get-ScamProp $p 'PerUserPolicy') { $managed += 'ProxySettingsPerUser is set' }
+        if (Get-ScamProp $p 'PartOfDomain') { $managed += 'the PC is joined to a domain' }
+        if ($managed.Count -gt 0) {
+            New-ScamSign -Rule 'proxy' -Category 'FakeSupport' -Severity 'Info' -Title 'Web proxy is set' -Evidence "User $($p.Sid): $($parts -join '; '). Probably set by policy or work network ($($managed -join '; ')). Report only." -Target ([string]$p.KeyPath)
+            continue
+        }
         New-ScamSign -Rule 'proxy' -Category 'FakeSupport' -Severity 'Warn' -Title 'Web proxy is set' -Evidence "User $($p.Sid): $($parts -join '; ')." -Action 'RemoveProxy' -Target ([string]$p.KeyPath)
     }
 }
@@ -484,18 +655,36 @@ function Get-ScamSign {
         @{ Name = 'recent-install'; Run = { Get-ScamRecentInstall -Catalog $Catalog -Days $Days } },
         @{ Name = 'quick-assist'; Run = { Get-ScamQuickAssist -Days $Days } }
     )
+    $seen = @{}
     foreach ($r in $rules) {
-        try { & $r.Run }
-        catch { New-ScamSign -Rule 'check-error' -Category 'Info' -Severity 'Info' -Title "Check '$($r.Name)' could not run" -Evidence $_.Exception.Message -Target $r.Name }
+        $out = @()
+        try { $out = @(& $r.Run) }
+        catch { $out = @(New-ScamSign -Rule 'check-error' -Category 'Info' -Severity 'Info' -Title "Check '$($r.Name)' could not run" -Evidence $_.Exception.Message -Target $r.Name) }
+        foreach ($s in $out) {
+            if (-not $s -or $seen.ContainsKey([string]$s.Key)) { continue }
+            $seen[[string]$s.Key] = $true
+            $s
+        }
     }
 }
 
+# Recently installed programs are a weak sign: they never raise the red banner on their own.
 function Format-ScamBanner {
     [CmdletBinding()]
     param([AllowEmptyCollection()][object[]]$Tools = @(), [AllowEmptyCollection()][object[]]$Signs = @())
     $flagged = @(@($Tools) | Where-Object { $_ -and -not $_.Trusted })
-    $warn = @(@($Signs) | Where-Object { $_ -and $_.Severity -eq 'Warn' })
-    if (($flagged.Count + $warn.Count) -eq 0) { return }
+    $warn = @(@($Signs) | Where-Object { $_ -and $_.Severity -eq 'Warn' -and $_.Rule -ne 'recent-install' })
+    $recent = @(@($Signs) | Where-Object { $_ -and $_.Severity -eq 'Warn' -and $_.Rule -eq 'recent-install' })
+    $recentLines = {
+        if ($recent.Count -gt 0) {
+            '  Recently installed programs to look at:'
+            foreach ($s in $recent) { "      $($s.Title)" }
+        }
+    }
+    if (($flagged.Count + $warn.Count) -eq 0) {
+        & $recentLines
+        return
+    }
     $bar = '=' * 72
     $bar
     '  POSSIBLE SCAM / REMOTE ACCESS'
@@ -508,6 +697,7 @@ function Format-ScamBanner {
         "  Check this: $($s.Title)"
         "      $($s.Evidence)"
     }
+    & $recentLines
     foreach ($s in @(@($Signs) | Where-Object { $_ -and $_.Severity -eq 'Info' })) { "  Note: $($s.Title)" }
     foreach ($t in @(@($Tools) | Where-Object { $_ -and $_.Trusted })) { "  Shop tool (left in place): $($t.Name)" }
     if ($flagged.Count -gt 0) { '  Recommended: Security.RemoteAccess (remove the programs you tick, one at a time).' }
@@ -519,10 +709,15 @@ function Invoke-ScamScan {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SessionDirectory, $Catalog = $null, [int]$Days = 30)
     if ($null -eq $Catalog) { $Catalog = Read-RemoteToolCatalog }
-    $tools = @(Get-RemoteAccessTool -Catalog $Catalog)
+    $toolError = $null
+    $tools = @()
+    try { $tools = @(Get-RemoteAccessTool -Catalog $Catalog) }
+    catch { $toolError = New-ScamSign -Rule 'check-error' -Category 'Info' -Severity 'Info' -Title "Check 'remote-tools' could not run" -Evidence $_.Exception.Message -Target 'remote-tools' }
     $signs = @(Get-ScamSign -Catalog $Catalog -Days $Days)
+    if ($toolError) { $signs = @($toolError) + $signs }
     $flagged = @($tools | Where-Object { -not $_.Trusted })
     $warn = @($signs | Where-Object { $_.Severity -eq 'Warn' })
+    $alertWarn = @($warn | Where-Object { $_.Rule -ne 'recent-install' })
     $keys = @()
     foreach ($k in @(@($flagged | ForEach-Object { "scam-remote-$($_.Id)" }) + @($warn | ForEach-Object { "scam-sign-$($_.Rule)" }))) { if ($keys -notcontains $k) { $keys += $k } }
     $doc = [ordered]@{
@@ -557,9 +752,9 @@ function Invoke-ScamScan {
     }
     [IO.File]::WriteAllText((Join-Path $SessionDirectory 'scam-check.md'), (($md.ToArray()) -join "`n"), $utf8)
     [pscustomobject]@{
-        Tools = $tools; Signs = $signs; Alert = (($flagged.Count + $warn.Count) -gt 0)
+        Tools = $tools; Signs = $signs; Alert = (($flagged.Count + $alertWarn.Count) -gt 0)
         FindingKeys = $keys; Banner = @(Format-ScamBanner -Tools $tools -Signs $signs)
     }
 }
 
-Export-ModuleMember -Function Test-ScamPhone, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, Invoke-ScamScan
+Export-ModuleMember -Function Test-ScamPhone, Find-ScamSupportSnippet, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, Invoke-ScamScan

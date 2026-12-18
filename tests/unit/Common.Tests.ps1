@@ -141,3 +141,15 @@ Describe 'Get-ShellFolderValue -Name' {
         Get-ShellFolderValue -Sid 'S-1-5-21-1-2-3-1001' -Name 'Desktop' | Should -Be '%USERPROFILE%\Desktop'
     }
 }
+
+Describe 'Get-LoadedUserSid' {
+    It 'accepts local, domain and Entra ID user hives and skips _Classes and well-known hives' {
+        Mock Get-ChildItem -ModuleName Common { @(
+            [pscustomobject]@{ PSChildName = 'S-1-5-21-1-2-3-1001' },
+            [pscustomobject]@{ PSChildName = 'S-1-12-1-111-222-333-444' },
+            [pscustomobject]@{ PSChildName = 'S-1-12-1-111-222-333-444_Classes' },
+            [pscustomobject]@{ PSChildName = 'S-1-5-18' },
+            [pscustomobject]@{ PSChildName = '.DEFAULT' }) }
+        @(Get-LoadedUserSid) | Should -Be @('S-1-5-21-1-2-3-1001', 'S-1-12-1-111-222-333-444')
+    }
+}

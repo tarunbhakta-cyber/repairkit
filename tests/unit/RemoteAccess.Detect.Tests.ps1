@@ -285,3 +285,16 @@ Describe 'Get-RaUserFolder' {
         @(Get-RaUserFolder -Kind DesktopDownloads) | Should -Not -Contain (Join-Path $script:prof 'AppData\Local\Temp')
     }
 }
+
+Describe 'Get-RaUserProfile' {
+    It 'includes Entra ID (S-1-12-1) profiles and skips service accounts' {
+        $d = Join-Path $TestDrive 'entra'; New-Item -ItemType Directory -Path $d | Out-Null
+        Mock Get-ChildItem -ModuleName RemoteAccess { @(
+            [pscustomobject]@{ PSChildName = 'S-1-12-1-1-2-3-4'; PSPath = 'k1' },
+            [pscustomobject]@{ PSChildName = 'S-1-5-18'; PSPath = 'k2' }) }
+        Mock Get-ItemProperty -ModuleName RemoteAccess { [pscustomobject]@{ ProfileImagePath = $d } }
+        $r = @(Get-RaUserProfile)
+        $r.Count | Should -Be 1
+        $r[0].Sid | Should -Be 'S-1-12-1-1-2-3-4'
+    }
+}

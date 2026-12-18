@@ -151,7 +151,7 @@ function Get-LoadedUserSid {
     param()
     @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue |
         ForEach-Object { [string]$_.PSChildName } |
-        Where-Object { $_ -match '^S-1-5-21-[\d-]+$' })
+        Where-Object { $_ -match '^S-1-(5-21|12-1)-[\d-]+$' })
 }
 
 # Uninstall entries. Default: machine (64/32-bit) and the current user. -AllUsers: machine and every loaded user hive.

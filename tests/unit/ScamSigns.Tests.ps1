@@ -81,10 +81,11 @@ Describe 'Scam sign rules' {
                 [pscustomobject]@{ Name = 'R1'; DisplayName = 'AnyDesk'; Group = ''; Program = 'C:\Program Files (x86)\AnyDesk\AnyDesk.exe'; LocalPorts = @('Any') },
                 [pscustomobject]@{ Name = 'R2'; DisplayName = 'VNC'; Group = ''; Program = ''; LocalPorts = @('5900') },
                 [pscustomobject]@{ Name = 'R3'; DisplayName = 'Remote Desktop'; Group = '@FirewallAPI.dll,-28752'; Program = 'C:\x\AnyDesk.exe'; LocalPorts = @('3389') },
-                [pscustomobject]@{ Name = 'R4'; DisplayName = 'Kaseya'; Group = ''; Program = 'C:\k\AgentMon.exe'; LocalPorts = @('Any') },
+                [pscustomobject]@{ Name = 'R4'; DisplayName = 'Kaseya'; Group = ''; Program = (Join-Path $env:ProgramFiles 'Kaseya\AgentMon.exe'); LocalPorts = @('Any') },
+                [pscustomobject]@{ Name = 'R6'; DisplayName = 'Kaseya lookalike'; Group = ''; Program = 'C:\k\AgentMon.exe'; LocalPorts = @('Any') },
                 [pscustomobject]@{ Name = 'R5'; DisplayName = 'Game'; Group = ''; Program = 'C:\g\game.exe'; LocalPorts = @('27015') }) }
             $s = @(Get-ScamFirewallRule -Catalog $script:cat)
-            @($s | ForEach-Object { "$($_.Rule)/$($_.Target)/$($_.Action)" }) | Should -Be @('firewall-rule/R1/RemoveFirewallRule', 'firewall-port/R2/')
+            @($s | ForEach-Object { "$($_.Rule)/$($_.Target)/$($_.Action)" }) | Should -Be @('firewall-rule/R1/RemoveFirewallRule', 'firewall-port/R2/', 'firewall-rule/R6/RemoveFirewallRule')
         }
     }
 
@@ -126,12 +127,22 @@ Describe 'Scam sign rules' {
             $s[0].Action | Should -Be 'QuarantineFile'
             $s[0].Target | Should -Be 'C:\Users\Owner\Desktop\Microsoft Support.url'
         }
-        It 'flags hosts lines that redirect Microsoft, bank or antivirus names, and nothing else' {
-            Mock Get-ScamHostsData -ModuleName ScamSigns { @('# 1.2.3.4 microsoft.com', '127.0.0.1 localhost', '0.0.0.0 www.malwarebytes.com', '10.1.1.1 login.mybank.com  # x', '192.168.1.5 nas.home') }
+        It 'warns for hosts lines that block security or update names or redirect bank names, and grades the rest Info' {
+            Mock Get-ScamHostsData -ModuleName ScamSigns { @('# 1.2.3.4 microsoft.com', '127.0.0.1 localhost', '0.0.0.0 www.malwarebytes.com', '10.1.1.1 login.chase.com  # x', '0.0.0.0 vortex.data.microsoft.com', '0.0.0.0 windowsupdate.microsoft.com', '0.0.0.0 adservice.google.com', '10.1.1.1 www.foodbank.com', '0.0.0.0 login.chase.com', '192.168.1.5 nas.home') }
             $s = @(Get-ScamHostsEntry)
-            @($s | ForEach-Object { $_.Target }) | Should -Be @('0.0.0.0 www.malwarebytes.com', '10.1.1.1 login.mybank.com  # x')
+            @($s | ForEach-Object { "$($_.Severity)/$($_.Target)" }) | Should -Be @(
+                'Warn/0.0.0.0 www.malwarebytes.com', 'Warn/10.1.1.1 login.chase.com  # x', 'Warn/0.0.0.0 windowsupdate.microsoft.com',
+                'Info/0.0.0.0 vortex.data.microsoft.com', 'Info/0.0.0.0 adservice.google.com', 'Info/10.1.1.1 www.foodbank.com', 'Info/0.0.0.0 login.chase.com')
             $s[0].Action | Should -Be 'RemoveHostsEntry'
             $s[0].DoneText | Should -Be 'Removed a redirect to a fake support website.'
+            @($s | Where-Object { $_.Severity -eq 'Info' } | ForEach-Object { $_.Action + $_.ReportText }) | Should -Be @('', '', '', '')
+        }
+        It 'caps hosts signs at 20 and adds one summary note' {
+            Mock Get-ScamHostsData -ModuleName ScamSigns { 1..30 | ForEach-Object { "0.0.0.0 ads$_.example.com" } }
+            $s = @(Get-ScamHostsEntry)
+            $s.Count | Should -Be 21
+            $s[20].Title | Should -Be '10 more hosts entries not listed'
+            $s[20].Severity | Should -Be 'Info'
         }
         It 'flags a manual proxy or proxy script per user hive' {
             Mock Get-ScamProxyData -ModuleName ScamSigns { @(
@@ -195,6 +206,95 @@ Describe 'Scam sign rules' {
         $s[0].Rule | Should -Be 'check-error'
         $s[0].Severity | Should -Be 'Info'
     }
+
+    Context 'fix round 1' {
+        BeforeEach {
+            Mock Get-ScamRemoteSettingData -ModuleName ScamSigns { [pscustomobject]@{ DenyTs = 1; DenyTsPolicy = $null; AllowHelp = 0; AllowHelpPolicy = $null; EditionId = 'Professional' } }
+        }
+        It 'reads administrators through ADSI when Get-LocalGroupMember fails' {
+            Mock Get-LocalGroupMember -ModuleName ScamSigns { throw 'orphaned member' }
+            Mock Get-ScamAdsiAdminMember -ModuleName ScamSigns { @([pscustomobject]@{ Sid = 'S-1-5-21-9-9-9-1005'; Local = $true }, [pscustomobject]@{ Sid = 'S-1-5-21-8-8-8-1'; Local = $false }) }
+            Mock Get-LocalUser -ModuleName ScamSigns { [pscustomobject]@{ Name = 'helpdesk'; Enabled = $true; PasswordLastSet = (Get-Date); LastLogon = $null } }
+            $a = @(Get-ScamAdminData)
+            $a.Count | Should -Be 1
+            $a[0].Sid | Should -Be 'S-1-5-21-9-9-9-1005'
+            $a[0].Name | Should -Be 'helpdesk'
+        }
+        It 'throws when both administrator lookups fail, so the scan records a check-error' {
+            Mock Get-LocalGroupMember -ModuleName ScamSigns { throw 'first failure' }
+            Mock Get-ScamAdsiAdminMember -ModuleName ScamSigns { throw 'second failure' }
+            { Get-ScamAdminData } | Should -Throw '*first failure*second failure*'
+            Mock Get-ScamAdminData -ModuleName ScamSigns { throw 'cannot read group' }
+            $s = @(Get-ScamSign -Catalog $script:cat)
+            $s.Count | Should -Be 1
+            $s[0].Rule | Should -Be 'check-error'
+        }
+        It 'treats a policy value as authoritative for Remote Desktop and Remote Assistance' {
+            Mock Get-ScamRemoteSettingData -ModuleName ScamSigns { [pscustomobject]@{ DenyTs = 0; DenyTsPolicy = 1; AllowHelp = 1; AllowHelpPolicy = 0; EditionId = 'Professional' } }
+            @(Get-ScamRemoteSetting).Count | Should -Be 0
+            Mock Get-ScamRemoteSettingData -ModuleName ScamSigns { [pscustomobject]@{ DenyTs = 1; DenyTsPolicy = 0; AllowHelp = 0; AllowHelpPolicy = 1; EditionId = 'Professional' } }
+            @(Get-ScamRemoteSetting | ForEach-Object { "$($_.Rule)/$($_.Action)" }) | Should -Be @('rdp-policy/', 'remote-assistance-policy/')
+        }
+        It 'does not report a Remote Desktop policy on Home' {
+            Mock Get-ScamRemoteSettingData -ModuleName ScamSigns { [pscustomobject]@{ DenyTs = 0; DenyTsPolicy = 0; AllowHelp = 0; AllowHelpPolicy = $null; EditionId = 'CoreSingleLanguage' } }
+            @(Get-ScamRemoteSetting).Count | Should -Be 0
+        }
+        It 'uses a plain BitLocker title and customer text' {
+            Mock Get-ScamBitLockerData -ModuleName ScamSigns { [pscustomobject]@{ ProtectedDrives = @('C:'); FirstEvent = [pscustomobject]@{ Id = 775; Time = (Get-Date).AddDays(-4) } } }
+            $s = @(Get-ScamBitLocker)
+            $s[0].Title | Should -Be 'BitLocker activity was logged recently'
+            $s[0].ReportText | Should -Match '^If drive encryption was turned on without you knowing'
+        }
+        It 'reads the oldest BitLocker event, not the newest 200' {
+            Mock Get-CimInstance -ModuleName ScamSigns { }
+            Mock Get-WinEvent -ModuleName ScamSigns { [pscustomobject]@{ Id = 770; TimeCreated = (Get-Date).AddDays(-20) } }
+            $null = Get-ScamBitLockerData
+            Should -Invoke Get-WinEvent -ModuleName ScamSigns -ParameterFilter { $Oldest -and $MaxEvents -eq 1 }
+        }
+        It 'grades browser policy by host: official store hosts and first-party sites are Info, support-looking hosts are Warn' {
+            Mock Get-ScamBrowserPolicyData -ModuleName ScamSigns { @(
+                [pscustomobject]@{ Scope = 'Machine'; Browser = 'Edge'; Name = 'ExtensionInstallForcelist'; Value = 'abcdefghijklmnopabcdefghijklmnop;https://edge.microsoft.com/extensionwebstorebase/v1/crx'; Path = 'p' },
+                [pscustomobject]@{ Scope = 'Machine'; Browser = 'Chrome'; Name = 'ExtensionInstallForcelist'; Value = 'abcdefghijklmnopabcdefghijklmnop;https://clients2.google.com/service/update2/crx'; Path = 'p' },
+                [pscustomobject]@{ Scope = 'Machine'; Browser = 'Chrome'; Name = 'ExtensionInstallForcelist'; Value = 'abcdefghijklmnopabcdefghijklmnop;https://pc-support.example/update.xml'; Path = 'p' },
+                [pscustomobject]@{ Scope = 'Machine'; Browser = 'Edge'; Name = 'HomepageLocation'; Value = 'https://www.bing.com/search?q=windows+support'; Path = 'p' },
+                [pscustomobject]@{ Scope = 'Machine'; Browser = 'Edge'; Name = 'HomepageLocation'; Value = 'https://intranet.contoso-tech.example/start'; Path = 'p' },
+                [pscustomobject]@{ Scope = 'Machine'; Browser = 'Edge'; Name = 'HomepageLocation'; Value = 'https://example.org/page'; Path = 'p' }) }
+            $s = @(Get-ScamBrowserPolicy)
+            @($s | ForEach-Object { $_.Severity }) | Should -Be @('Info', 'Info', 'Warn', 'Info', 'Info', 'Info')
+            @($s | Where-Object { $_.Severity -eq 'Info' } | ForEach-Object { $_.ReportText }) | Should -Be @('', '', '', '', '')
+        }
+        It 'keeps a proxy offered for removal on a plain PC and makes it report-only when managed' {
+            $base = @{ Sid = 'S-1-5-21-9-9-9-1001'; KeyPath = 'k'; ProxyEnable = 1; ProxyServer = '10.9.9.9:8080'; AutoConfigURL = '' }
+            Mock Get-ScamProxyData -ModuleName ScamSigns { [pscustomobject]($base + @{ PolicyPresent = $false; PerUserPolicy = $false; PartOfDomain = $false }) }
+            $s = @(Get-ScamProxy)
+            $s[0].Severity | Should -Be 'Warn'
+            $s[0].Action | Should -Be 'RemoveProxy'
+            foreach ($f in 'PolicyPresent', 'PerUserPolicy', 'PartOfDomain') {
+                $script:flag = $f
+                Mock Get-ScamProxyData -ModuleName ScamSigns { $h = $base + @{ PolicyPresent = $false; PerUserPolicy = $false; PartOfDomain = $false }; $h[$script:flag] = $true; [pscustomobject]$h }
+                $m = @(Get-ScamProxy)
+                $m[0].Severity | Should -Be 'Info'
+                $m[0].Action | Should -Be ''
+                $m[0].Evidence | Should -Match 'policy or work network'
+            }
+        }
+        It 'needs the support word and the phone number close together, and ignores script blocks' {
+            Mock Get-ScamSupportFileData -ModuleName ScamSigns { @(
+                [pscustomobject]@{ Path = 'C:\a\ok.txt'; Name = 'ok.txt'; Text = 'Microsoft Support call 1-888-555-0199 now' },
+                [pscustomobject]@{ Path = 'C:\a\far.txt'; Name = 'far.txt'; Text = ('Windows ' + (' ' * 300) + 'call 1-888-555-0199') },
+                [pscustomobject]@{ Path = 'C:\a\page.html'; Name = 'page.html'; Text = '<html><script>var windows = "support"; var n = "800-555-1234";</script><body>Hello</body></html>' },
+                [pscustomobject]@{ Path = 'C:\a\num.txt'; Name = 'num.txt'; Text = 'Windows support id=+1000000000 and 2147483647' }) }
+            $s = @(Get-ScamSupportFile)
+            @($s | ForEach-Object { $_.Target }) | Should -Be @('C:\a\ok.txt')
+            $s[0].Evidence | Should -Match 'Microsoft Support call 1-888-555-0199'
+        }
+        It 'removes duplicate signs by key' {
+            Mock Get-ScamProxyData -ModuleName ScamSigns { @(
+                [pscustomobject]@{ Sid = 'S-1-5-21-9-9-9-1001'; KeyPath = 'k'; ProxyEnable = 1; ProxyServer = 'a:1'; AutoConfigURL = '' },
+                [pscustomobject]@{ Sid = 'S-1-5-21-9-9-9-1001'; KeyPath = 'k'; ProxyEnable = 1; ProxyServer = 'a:1'; AutoConfigURL = '' }) }
+            @(Get-ScamSign -Catalog $script:cat).Count | Should -Be 1
+        }
+    }
 }
 
 Describe 'Test-ScamPhone' {
@@ -205,6 +305,12 @@ Describe 'Test-ScamPhone' {
         @{ Text = 'Version 10.0.19045.1234'; Expected = $false }
         @{ Text = 'KB5034441'; Expected = $false }
         @{ Text = 'no number here'; Expected = $false }
+        @{ Text = '(800) 555-1234'; Expected = $true }
+        @{ Text = '800-555-1234'; Expected = $true }
+        @{ Text = '+1 800 555 1234'; Expected = $true }
+        @{ Text = 'id=+1000000000'; Expected = $false }
+        @{ Text = 'max 2147483647'; Expected = $false }
+        @{ Text = '8005551234'; Expected = $false }
     ) {
         Test-ScamPhone -Text $Text | Should -Be $Expected
     }
@@ -242,6 +348,33 @@ Describe 'Invoke-ScamScan' {
         @($r.Banner).Count | Should -Be 0
         @($r.FindingKeys).Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $script:dir 'scam-scan.json') | Should -BeTrue
+    }
+}
+
+
+Describe 'Invoke-ScamScan and banner, fix round 1' {
+    BeforeEach {
+        $script:dir = New-Dir
+        $script:recentSign = [pscustomobject]@{ Key = 'recent-install|arp|x'; Rule = 'recent-install'; Category = 'RecentInstall'; Severity = 'Warn'; Title = 'Recently installed: PC Speed Booster'; Evidence = 'e'; Action = ''; Target = 'arp|x'; ReportText = ''; DoneText = '' }
+    }
+    It 'does not raise the red banner when recent installs are the only Warn signs' {
+        $b = @(Format-ScamBanner -Tools @() -Signs @($script:recentSign))
+        ($b -join "`n") | Should -Not -Match 'POSSIBLE SCAM'
+        ($b -join "`n") | Should -Match 'Recently installed programs to look at'
+        ($b -join "`n") | Should -Match 'PC Speed Booster'
+        Mock Get-RemoteAccessTool -ModuleName ScamSigns { @() }
+        Mock Get-ScamSign -ModuleName ScamSigns { @($script:recentSign) }
+        $r = Invoke-ScamScan -SessionDirectory $script:dir -Catalog $script:cat
+        $r.Alert | Should -BeFalse
+        $r.FindingKeys | Should -Be @('scam-sign-recent-install')
+    }
+    It 'still writes the scan files when tool detection throws' {
+        Mock Get-RemoteAccessTool -ModuleName ScamSigns { throw 'boom' }
+        Mock Get-ScamSign -ModuleName ScamSigns { }
+        $r = Invoke-ScamScan -SessionDirectory $script:dir -Catalog $script:cat
+        @($r.Signs)[0].Rule | Should -Be 'check-error'
+        Test-Path -LiteralPath (Join-Path $script:dir 'scam-scan.json') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:dir 'scam-check.md') | Should -BeTrue
     }
 }
 
