@@ -153,4 +153,355 @@ function Split-RaCommandLine {
     [pscustomobject]@{ Exe = [Environment]::ExpandEnvironmentVariables($exe); Rest = $rest.Trim() }
 }
 
-Export-ModuleMember -Function Get-RemoteToolCatalogPath, Read-RemoteToolCatalog, Test-RaLike, Get-RaSignerName, Find-RemoteToolMatch, Split-RaCommandLine
+# ---- Detection (read-only) ----
+
+# Signature checks are slow: facts are cached by path, size and last write for the life of the module.
+$script:FactsCache = @{}
+
+function Clear-RaFactsCache {
+    [CmdletBinding()]
+    param()
+    $script:FactsCache = @{}
+}
+
+function Get-RaFileFacts {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $product = ''; $original = ''; $signer = ''; $status = 'Unknown'
+    try {
+        $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+        if ($vi.ProductName) { $product = ([string]$vi.ProductName).Trim() }
+        if ($vi.OriginalFilename) { $original = ([string]$vi.OriginalFilename).Trim() }
+    } catch { }
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        $status = [string]$sig.Status
+        if ($sig.SignerCertificate) { $signer = Get-RaSignerName -Subject ([string]$sig.SignerCertificate.Subject) }
+    } catch { }
+    [pscustomobject]@{ Product = $product; OriginalName = $original; Signer = $signer; SignatureStatus = $status }
+}
+
+function Get-RaCachedFacts {
+    [CmdletBinding()]
+    param([AllowEmptyString()][AllowNull()][string]$Path)
+    if (-not $Path) { return $null }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer) { return $null }
+    $key = '{0}|{1}|{2}' -f $item.FullName.ToLowerInvariant(), $item.Length, $item.LastWriteTimeUtc.Ticks
+    if (-not $script:FactsCache.ContainsKey($key)) { $script:FactsCache[$key] = Get-RaFileFacts -Path $item.FullName }
+    $script:FactsCache[$key]
+}
+
+function Test-RaUnder {
+    param([AllowEmptyString()][AllowNull()][string]$Path, [AllowEmptyCollection()][string[]]$Roots)
+    if (-not $Path) { return $false }
+    foreach ($r in @($Roots | Where-Object { $_ })) {
+        if ($Path.StartsWith(([string]$r).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    $false
+}
+
+# Where installed programs live (a trusted tool's files must be here or validly signed).
+function Get-RaInstallRoot {
+    @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432, $env:ProgramData) | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') } | Select-Object -Unique)
+}
+
+function ConvertTo-RaDate {
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    if (-not $Text) { return '' }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($Text -match '^\d{8}$') {
+        try { return [datetime]::ParseExact($Text, 'yyyyMMdd', $inv).ToString('yyyy-MM-dd') } catch { return '' }
+    }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse($Text, $inv, [Globalization.DateTimeStyles]::None, [ref]$d)) { return $d.ToString('yyyy-MM-dd') }
+    ''
+}
+
+function Get-RaService {
+    [CmdletBinding()]
+    param()
+    foreach ($s in @(Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue)) {
+        [pscustomobject]@{
+            Name = [string]$s.Name; DisplayName = [string]$s.DisplayName; State = [string]$s.State; StartMode = [string]$s.StartMode
+            Path = (Split-RaCommandLine -CommandLine ([string]$s.PathName)).Exe
+        }
+    }
+}
+
+function Get-RaProcess {
+    [CmdletBinding()]
+    param()
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $path = ''
+        try { $path = [string]$p.Path } catch { $path = '' }
+        $name = "$($p.ProcessName).exe"
+        if ($path) { $name = Split-Path -Leaf $path }
+        [pscustomobject]@{ Id = [int]$p.Id; Name = $name; Path = $path }
+    }
+}
+
+function Get-RaScheduledTask {
+    [CmdletBinding()]
+    param()
+    foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        $exe = ''
+        foreach ($a in @($t.Actions)) {
+            if ($a -and $a.PSObject.Properties['Execute'] -and $a.Execute) { $exe = [Environment]::ExpandEnvironmentVariables(([string]$a.Execute).Trim().Trim('"')); break }
+        }
+        $date = ''; $author = ''
+        if ($t.PSObject.Properties['Date'] -and $t.Date) { $date = [string]$t.Date }
+        if ($t.PSObject.Properties['Author'] -and $t.Author) { $author = [string]$t.Author }
+        [pscustomobject]@{ Name = "$($t.TaskPath)$($t.TaskName)"; TaskPath = [string]$t.TaskPath; Exe = $exe; Date = $date; Author = $author }
+    }
+}
+
+# Run keys (machine and every loaded user hive) and .exe files in Startup folders. Shortcuts are not resolved.
+function Get-RaStartupEntry {
+    [CmdletBinding()]
+    param()
+    $keys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')
+    foreach ($sid in @(Get-LoadedUserSid)) { $keys += "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Run" }
+    foreach ($k in $keys) {
+        $item = Get-Item -LiteralPath $k -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        foreach ($n in @($item.GetValueNames())) {
+            if (-not $n) { continue }
+            $cmd = [string]$item.GetValue($n)
+            [pscustomobject]@{ Location = $k; Name = $n; Command = $cmd; Exe = (Split-RaCommandLine -CommandLine $cmd).Exe }
+        }
+    }
+    $folders = @()
+    if ($env:ProgramData) { $folders += Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp' }
+    foreach ($pr in @(Get-RaUserProfile)) { $folders += Join-Path $pr.Path 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup' }
+    foreach ($f in $folders) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $f -File -Filter '*.exe' -Force -ErrorAction SilentlyContinue)) {
+            [pscustomobject]@{ Location = $f; Name = $file.Name; Command = $file.FullName; Exe = $file.FullName }
+        }
+    }
+}
+
+function Get-RaUserProfile {
+    [CmdletBinding()]
+    param()
+    foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue)) {
+        $sid = [string]$k.PSChildName
+        if ($sid -notmatch '^S-1-5-21-[\d-]+$') { continue }
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        $x = $null
+        if ($p) { $x = $p.PSObject.Properties['ProfileImagePath'] }
+        if (-not $x -or -not $x.Value) { continue }
+        $path = [Environment]::ExpandEnvironmentVariables([string]$x.Value)
+        if (Test-Path -LiteralPath $path -PathType Container) { [pscustomobject]@{ Sid = $sid; Path = $path } }
+    }
+}
+
+# Downloads and Desktop of every profile (and Temp with -Kind All), plus the Public Desktop and Downloads.
+function Get-RaUserFolder {
+    [CmdletBinding()]
+    param([ValidateSet('All', 'DesktopDownloads')][string]$Kind = 'All')
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($pr in @(Get-RaUserProfile)) {
+        $dl = Get-UserDownloadsFolder -User ([pscustomobject]@{ Sid = $pr.Sid; ProfilePath = $pr.Path })
+        if ($dl) { $out.Add([string]$dl) }
+        $desk = $null
+        $raw = Get-ShellFolderValue -Sid $pr.Sid -Name 'Desktop'
+        if ($raw) { $desk = [Environment]::ExpandEnvironmentVariables(([string]$raw -replace '%USERPROFILE%', ([string]$pr.Path).Replace('$', '$$'))) }
+        if (-not $desk -or -not (Test-Path -LiteralPath $desk -PathType Container)) { $desk = Join-Path $pr.Path 'Desktop' }
+        $out.Add($desk)
+        if ($Kind -eq 'All') { $out.Add((Join-Path $pr.Path 'AppData\Local\Temp')) }
+    }
+    if ($env:PUBLIC) {
+        $out.Add((Join-Path $env:PUBLIC 'Desktop'))
+        $out.Add((Join-Path $env:PUBLIC 'Downloads'))
+    }
+    $seen = @{}
+    foreach ($d in $out) {
+        if (-not $d) { continue }
+        $norm = $d.TrimEnd('\')
+        $k = $norm.ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        if (Test-Path -LiteralPath $norm -PathType Container) { $norm }
+    }
+}
+
+# Executables in each root and its direct subfolders (no deeper), with hard caps.
+function Get-RaPortableCandidate {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][string[]]$Roots = @(),
+        [int]$MaxSubfolders = 200,
+        [int]$MaxPerFolder = 300,
+        [int]$MaxTotal = 1000,
+        [long]$MaxBytes = 209715200
+    )
+    $total = 0
+    foreach ($r in @($Roots | Where-Object { $_ })) {
+        $dirs = @($r)
+        $dirs += @(Get-ChildItem -LiteralPath $r -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Select-Object -First $MaxSubfolders | ForEach-Object { $_.FullName })
+        foreach ($d in $dirs) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $d -File -Filter '*.exe' -Force -ErrorAction SilentlyContinue | Select-Object -First $MaxPerFolder)) {
+                if ($total -ge $MaxTotal) { return }
+                if ($f.Length -gt $MaxBytes) { continue }
+                $total++
+                [pscustomobject]@{ Path = $f.FullName; Name = $f.Name; Length = [long]$f.Length; Created = $f.CreationTime; Modified = $f.LastWriteTime }
+            }
+        }
+    }
+}
+
+# One evidence record. A trusted tool's file outside the install folders that is not validly signed
+# by the tool's signer is a look-alike: never trusted.
+function New-RaHit {
+    param(
+        $Match, [string]$Kind, [string]$Source, [string]$Path = '', [string]$InstallDate = '', [bool]$Running = $false,
+        $Facts = $null, [hashtable]$Extra = @{}, [AllowEmptyCollection()][string[]]$InstallRoots = @()
+    )
+    $tool = $Match.Tool
+    $signer = [string](Get-RaProp $Facts 'Signer')
+    $status = [string](Get-RaProp $Facts 'SignatureStatus')
+    $id = [string]$tool.Id; $name = [string]$tool.Name; $trusted = [bool]$tool.Trusted
+    $matched = [string]$Match.Matched
+    if ($trusted) {
+        # A name match is only a candidate: proof is the install root or a valid signature by the tool's signer.
+        $proofPath = $Path
+        if ($Kind -eq 'Installed') { $proofPath = ([string]$Extra['InstallLocation']).TrimEnd('\') + '\x' }
+        $inPlace = Test-RaUnder $proofPath $InstallRoots
+        $signed = ($status -eq 'Valid') -and (Test-RaLike $signer $tool.Signers)
+        if (-not $inPlace -and -not $signed) {
+            $id = "$($tool.Id)-lookalike"
+            $name = "Unknown program named like $($tool.Name)"
+            $trusted = $false
+            $matched = "$matched (named like the shop tool, but not installed or signed like it)"
+        }
+    }
+    $h = [ordered]@{
+        ToolId = $id; ToolName = $name; Trusted = $trusted; Kind = $Kind; Source = $Source; Matched = $matched
+        Path = $Path; InstallDate = $InstallDate; Running = $Running; Signer = $signer; SignatureStatus = $status
+    }
+    foreach ($k in @($Extra.Keys)) { $h[$k] = $Extra[$k] }
+    [pscustomobject]$h
+}
+
+function Find-RemoteAccessHit {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Catalog)
+    $sysRoot = ([string]$env:SystemRoot).TrimEnd('\')
+    $installRoots = @(Get-RaInstallRoot)
+    $hits = New-Object System.Collections.Generic.List[object]
+    $procs = @(Get-RaProcess)
+    $running = @{}
+    foreach ($p in $procs) { if ($p.Path) { $running[([string]$p.Path).ToLowerInvariant()] = $true } }
+    # Windows binaries are matched by name only (no signature check).
+    $factsFor = { param([string]$Path)
+        if (-not $Path -or (Test-RaUnder $Path @($sysRoot))) { return $null }
+        Get-RaCachedFacts -Path $Path
+    }
+    $leaf = { param([string]$Path) if ($Path) { Split-Path -Leaf $Path } else { '' } }
+    $add = { param($Match, [string]$Kind, [string]$Source, [string]$Path, [string]$InstallDate, [bool]$IsRunning, $Facts, [hashtable]$Extra)
+        $hits.Add((New-RaHit -Match $Match -Kind $Kind -Source $Source -Path $Path -InstallDate $InstallDate -Running $IsRunning -Facts $Facts -Extra $Extra -InstallRoots $installRoots))
+    }
+
+    foreach ($e in @(Get-ArpEntry -AllUsers)) {
+        $m = Find-RemoteToolMatch -Catalog $Catalog -DisplayName ([string]$e.DisplayName) -Publisher ([string](Get-RaProp $e 'Publisher'))
+        if (-not $m) { continue }
+        $loc = ([string](Get-RaProp $e 'InstallLocation')).Trim().Trim('"').TrimEnd('\')
+        $isRunning = $false
+        if ($loc.Length -gt 3) {
+            foreach ($rp in @($running.Keys)) { if ($rp.StartsWith($loc.ToLowerInvariant() + '\')) { $isRunning = $true; break } }
+        }
+        & $add $m 'Installed' 'Uninstall entry' ([string](Get-RaProp $e 'KeyPath')) (ConvertTo-RaDate ([string](Get-RaProp $e 'InstallDate'))) $isRunning $null @{
+            DisplayName = [string]$e.DisplayName; UninstallString = [string](Get-RaProp $e 'UninstallString')
+            QuietUninstallString = [string](Get-RaProp $e 'QuietUninstallString'); Scope = [string](Get-RaProp $e 'Scope'); InstallLocation = $loc
+        }
+    }
+    foreach ($s in @(Get-RaService)) {
+        $facts = & $factsFor ([string]$s.Path)
+        $m = Find-RemoteToolMatch -Catalog $Catalog -ServiceName ([string]$s.Name) -ServiceDisplayName ([string]$s.DisplayName) -FileName (& $leaf ([string]$s.Path)) -Facts $facts
+        if (-not $m) { continue }
+        & $add $m 'Service' 'Service' ([string]$s.Path) '' ([string]$s.State -eq 'Running') $facts @{ ServiceName = [string]$s.Name; StartMode = [string]$s.StartMode }
+    }
+    foreach ($p in $procs) {
+        $path = [string]$p.Path
+        $facts = & $factsFor $path
+        $m = Find-RemoteToolMatch -Catalog $Catalog -FileName ([string]$p.Name) -Facts $facts
+        if (-not $m) { continue }
+        $kind = 'Process'
+        if ($path -and -not (Test-RaUnder $path (@($installRoots) + @($sysRoot)))) { $kind = 'Portable' }
+        & $add $m $kind 'Running process' $path '' $true $facts @{ ProcessId = [int]$p.Id }
+    }
+    foreach ($t in @(Get-RaScheduledTask)) {
+        if ([string]$t.TaskPath -like '\Microsoft\*') { continue }
+        $facts = & $factsFor ([string]$t.Exe)
+        $m = Find-RemoteToolMatch -Catalog $Catalog -FileName (& $leaf ([string]$t.Exe)) -Facts $facts
+        if (-not $m) { continue }
+        & $add $m 'Task' 'Scheduled task' ([string]$t.Exe) (ConvertTo-RaDate ([string]$t.Date)) $false $facts @{ TaskName = [string]$t.Name }
+    }
+    foreach ($s in @(Get-RaStartupEntry)) {
+        $facts = & $factsFor ([string]$s.Exe)
+        $m = Find-RemoteToolMatch -Catalog $Catalog -FileName (& $leaf ([string]$s.Exe)) -Facts $facts
+        if (-not $m) { continue }
+        & $add $m 'Startup' 'Startup entry' ([string]$s.Exe) '' $false $facts @{ StartupName = [string]$s.Name; StartupLocation = [string]$s.Location }
+    }
+    foreach ($f in @(Get-RaPortableCandidate -Roots @(Get-RaUserFolder))) {
+        $facts = Get-RaCachedFacts -Path ([string]$f.Path)
+        $m = Find-RemoteToolMatch -Catalog $Catalog -FileName ([string]$f.Name) -Facts $facts
+        if (-not $m) { continue }
+        $created = ''
+        if ($f.Created -is [datetime]) { $created = $f.Created.ToString('yyyy-MM-dd') }
+        & $add $m 'Portable' 'File in a user folder' ([string]$f.Path) $created ($running.ContainsKey(([string]$f.Path).ToLowerInvariant())) $facts @{ Size = [long]$f.Length }
+    }
+    $hits.ToArray()
+}
+
+function Get-RemoteAccessTool {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Catalog, [AllowEmptyCollection()][object[]]$Hits = @())
+    if (-not $PSBoundParameters.ContainsKey('Hits')) { $Hits = @(Find-RemoteAccessHit -Catalog $Catalog) }
+    $order = New-Object System.Collections.Generic.List[string]
+    $groups = @{}
+    foreach ($h in @($Hits | Where-Object { $_ })) {
+        $id = [string]$h.ToolId
+        if (-not $groups.ContainsKey($id)) { $groups[$id] = New-Object System.Collections.Generic.List[object]; $order.Add($id) }
+        $groups[$id].Add($h)
+    }
+    foreach ($id in $order) {
+        $g = @($groups[$id].ToArray())
+        $kinds = @()
+        foreach ($x in $g) { if ($kinds -notcontains [string]$x.Kind) { $kinds += [string]$x.Kind } }
+        $dates = @($g | ForEach-Object { [string]$_.InstallDate } | Where-Object { $_ } | Sort-Object)
+        $evidence = @($g | ForEach-Object {
+            $where = 'no path'
+            if ($_.Path) { $where = [string]$_.Path }
+            '{0}: {1} ({2})' -f $_.Source, $_.Matched, $where
+        })
+        [pscustomobject]@{
+            Id = $id; Name = [string]$g[0].ToolName; Trusted = [bool]$g[0].Trusted
+            Kinds = $kinds
+            InstallDate = [string](@($dates) | Select-Object -First 1)
+            Running = (@($g | Where-Object { $_.Running }).Count -gt 0)
+            Signer = [string](@($g | ForEach-Object { [string]$_.Signer } | Where-Object { $_ }) | Select-Object -First 1)
+            Entries = @($g | Where-Object { $_.Kind -eq 'Installed' })
+            Services = @(@($g | Where-Object { $_.Kind -eq 'Service' } | ForEach-Object { [string]$_.ServiceName }) | Select-Object -Unique)
+            ProcessIds = @(@($g | Where-Object { $_.PSObject.Properties['ProcessId'] } | ForEach-Object { [int]$_.ProcessId }) | Select-Object -Unique)
+            PortableFiles = @(@($g | Where-Object { $_.Kind -eq 'Portable' -and $_.Path } | ForEach-Object { [string]$_.Path }) | Select-Object -Unique)
+            Evidence = $evidence
+            Hits = $g
+        }
+    }
+}
+
+function Format-RemoteAccessTool {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Tool)
+    $parts = @("$($Tool.Name) ($(@($Tool.Kinds) -join ', '))")
+    if ($Tool.InstallDate) { $parts += "since $($Tool.InstallDate)" }
+    if ($Tool.Running) { $parts += 'running now' } else { $parts += 'not running' }
+    if ($Tool.Signer) { $parts += "signed by $($Tool.Signer)" }
+    $parts -join '; '
+}
+
+Export-ModuleMember -Function Get-RemoteToolCatalogPath, Read-RemoteToolCatalog, Test-RaLike, Get-RaSignerName, Find-RemoteToolMatch, Split-RaCommandLine, Clear-RaFactsCache, Get-RaFileFacts, Get-RaCachedFacts, Get-RaService, Get-RaProcess, Get-RaScheduledTask, Get-RaStartupEntry, Get-RaUserProfile, Get-RaUserFolder, Get-RaPortableCandidate, Find-RemoteAccessHit, Get-RemoteAccessTool, Format-RemoteAccessTool

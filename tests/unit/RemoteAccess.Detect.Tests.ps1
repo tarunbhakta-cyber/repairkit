@@ -1,0 +1,184 @@
+BeforeAll {
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\RemoteAccess.psm1') -Force
+    $script:cat = Read-RemoteToolCatalog
+    $script:pf86 = ${env:ProgramFiles(x86)}
+    if (-not $script:pf86) { $script:pf86 = $env:ProgramFiles }
+    $script:dl = 'C:\Users\Someone\Downloads'
+}
+
+Describe 'Find-RemoteAccessHit and Get-RemoteAccessTool' {
+    BeforeEach {
+        $script:arp = @(); $script:svc = @(); $script:proc = @(); $script:task = @(); $script:startup = @(); $script:files = @(); $script:facts = @{}
+        Mock Get-ArpEntry -ModuleName RemoteAccess { @($script:arp) }
+        Mock Get-RaService -ModuleName RemoteAccess { @($script:svc) }
+        Mock Get-RaProcess -ModuleName RemoteAccess { @($script:proc) }
+        Mock Get-RaScheduledTask -ModuleName RemoteAccess { @($script:task) }
+        Mock Get-RaStartupEntry -ModuleName RemoteAccess { @($script:startup) }
+        Mock Get-RaUserFolder -ModuleName RemoteAccess { @($script:dl) }
+        Mock Get-RaPortableCandidate -ModuleName RemoteAccess { @($script:files) }
+        Mock Get-RaCachedFacts -ModuleName RemoteAccess {
+            if ($Path -and $script:facts.ContainsKey($Path)) { return $script:facts[$Path] }
+            [pscustomobject]@{ Signer = ''; SignatureStatus = 'NotSigned'; Product = ''; OriginalName = '' }
+        }
+    }
+
+    It 'reports an installed, running AnyDesk with its entry, service, process and install date' {
+        $dir = Join-Path $script:pf86 'AnyDesk'
+        $script:arp = @([pscustomobject]@{ DisplayName = 'AnyDesk'; Publisher = 'AnyDesk Software GmbH'; InstallDate = '20261210'; InstallLocation = "`"$dir`"";
+            UninstallString = "`"$dir\AnyDesk.exe`" --uninstall"; QuietUninstallString = ''; KeyPath = 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\AnyDesk'; Scope = 'Machine32' })
+        $script:svc = @([pscustomobject]@{ Name = 'AnyDesk'; DisplayName = 'AnyDesk Service'; State = 'Running'; StartMode = 'Auto'; Path = "$dir\AnyDesk.exe" })
+        $script:proc = @([pscustomobject]@{ Id = 4242; Name = 'AnyDesk.exe'; Path = "$dir\AnyDesk.exe" })
+        $script:facts["$dir\AnyDesk.exe"] = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid'; Product = 'AnyDesk'; OriginalName = 'AnyDesk.exe' }
+        $tools = @(Get-RemoteAccessTool -Catalog $script:cat)
+        $tools.Count | Should -Be 1
+        $t = $tools[0]
+        $t.Id | Should -Be 'anydesk'
+        $t.Trusted | Should -BeFalse
+        $t.Kinds | Should -Be @('Installed', 'Service', 'Process')
+        $t.Running | Should -BeTrue
+        $t.InstallDate | Should -Be '2026-12-10'
+        $t.Signer | Should -Be 'AnyDesk Software GmbH'
+        @($t.Entries).Count | Should -Be 1
+        $t.Entries[0].UninstallString | Should -Match '--uninstall'
+        $t.Services | Should -Be @('AnyDesk')
+        $t.ProcessIds | Should -Be @(4242)
+        @($t.PortableFiles).Count | Should -Be 0
+        ($t.Evidence -join "`n") | Should -Match "Uninstall entry: display name 'AnyDesk'"
+    }
+    It 'catches a renamed portable copy in Downloads by its signer' {
+        $p = "$script:dl\invoice.exe"
+        $script:files = @([pscustomobject]@{ Path = $p; Name = 'invoice.exe'; Length = 5000000; Created = [datetime]'2026-12-11'; Modified = [datetime]'2026-12-11' })
+        $script:facts[$p] = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' }
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'anydesk'
+        $t.Kinds | Should -Be @('Portable')
+        $t.PortableFiles | Should -Be @($p)
+        $t.InstallDate | Should -Be '2026-12-11'
+        $t.Running | Should -BeFalse
+        $t.Hits[0].Matched | Should -Be "signed by 'AnyDesk Software GmbH'"
+    }
+    It 'marks a portable copy that is running from Downloads, once' {
+        $p = "$script:dl\support.exe"
+        $script:files = @([pscustomobject]@{ Path = $p; Name = 'support.exe'; Length = 100; Created = [datetime]'2026-12-11'; Modified = [datetime]'2026-12-11' })
+        $script:proc = @([pscustomobject]@{ Id = 77; Name = 'support.exe'; Path = $p })
+        $script:facts[$p] = [pscustomobject]@{ Signer = ''; SignatureStatus = 'NotSigned'; Product = 'RustDesk'; OriginalName = 'rustdesk.exe' }
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'rustdesk'
+        $t.Kinds | Should -Be @('Portable')
+        $t.Running | Should -BeTrue
+        $t.ProcessIds | Should -Be @(77)
+        $t.PortableFiles | Should -Be @($p)
+    }
+    It 'treats the installed Kaseya agent as the trusted shop tool' {
+        $dir = Join-Path $script:pf86 'Kaseya\ABC123'
+        $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = '20250101'; InstallLocation = $dir; UninstallString = "$dir\KASetup.exe"; QuietUninstallString = ''; KeyPath = 'HKLM\x'; Scope = 'Machine32' })
+        $script:proc = @([pscustomobject]@{ Id = 5; Name = 'AgentMon.exe'; Path = "$dir\AgentMon.exe" })
+        $tools = @(Get-RemoteAccessTool -Catalog $script:cat)
+        $tools.Count | Should -Be 1
+        $tools[0].Id | Should -Be 'kaseya'
+        $tools[0].Trusted | Should -BeTrue
+    }
+    It 'does not trust an unsigned file named like the Kaseya agent in Downloads' {
+        $p = "$script:dl\AgentMon.exe"
+        $script:files = @([pscustomobject]@{ Path = $p; Name = 'AgentMon.exe'; Length = 100; Created = [datetime]'2026-12-11'; Modified = [datetime]'2026-12-11' })
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya-lookalike'
+        $t.Trusted | Should -BeFalse
+        $t.Name | Should -Be 'Unknown program named like Kaseya agent'
+        $t.Hits[0].Matched | Should -Match 'not installed or signed like it'
+    }
+    It 'trusts a Kaseya-named file outside the install folders only when validly signed by Kaseya' {
+        $p = "$script:dl\AgentMon.exe"
+        $script:files = @([pscustomobject]@{ Path = $p; Name = 'AgentMon.exe'; Length = 100; Created = [datetime]'2026-12-11'; Modified = [datetime]'2026-12-11' })
+        $script:facts[$p] = [pscustomobject]@{ Signer = 'Kaseya Limited'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' }
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya'
+        $t.Trusted | Should -BeTrue
+        $script:facts[$p] = [pscustomobject]@{ Signer = 'Kaseya Limited'; SignatureStatus = 'HashMismatch'; Product = ''; OriginalName = '' }
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya-lookalike'
+        $t.Trusted | Should -BeFalse
+    }
+    It 'finds a scheduled task and a startup entry, and ignores Microsoft tasks' {
+        $script:task = @(
+            [pscustomobject]@{ Name = '\Updater'; TaskPath = '\'; Exe = "$script:dl\rustdesk.exe"; Date = '2026-12-12T10:00:00'; Author = '' },
+            [pscustomobject]@{ Name = '\Microsoft\Windows\X'; TaskPath = '\Microsoft\Windows\'; Exe = 'C:\Tools\AnyDesk.exe'; Date = ''; Author = '' }
+        )
+        $script:startup = @([pscustomobject]@{ Location = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; Name = 'Help'; Command = '"C:\Tools\TeamViewer.exe" --minimize'; Exe = 'C:\Tools\TeamViewer.exe' })
+        $tools = @(Get-RemoteAccessTool -Catalog $script:cat)
+        @($tools | ForEach-Object { $_.Id }) | Should -Be @('rustdesk', 'teamviewer')
+        $tools[0].Kinds | Should -Be @('Task')
+        $tools[0].InstallDate | Should -Be '2026-12-12'
+        $tools[1].Kinds | Should -Be @('Startup')
+    }
+    It 'reports nothing for ordinary software and never checks Windows binaries' {
+        $script:proc = @(
+            [pscustomobject]@{ Id = 1; Name = 'chrome.exe'; Path = 'C:\Program Files\Google\Chrome\Application\chrome.exe' },
+            [pscustomobject]@{ Id = 2; Name = 'svchost.exe'; Path = (Join-Path $env:SystemRoot 'System32\svchost.exe') }
+        )
+        $script:facts['C:\Program Files\Google\Chrome\Application\chrome.exe'] = [pscustomobject]@{ Signer = 'Google LLC'; SignatureStatus = 'Valid'; Product = 'Google Chrome'; OriginalName = 'chrome.exe' }
+        $script:svc = @([pscustomobject]@{ Name = 'Spooler'; DisplayName = 'Print Spooler'; State = 'Running'; StartMode = 'Auto'; Path = (Join-Path $env:SystemRoot 'System32\spoolsv.exe') })
+        @(Get-RemoteAccessTool -Catalog $script:cat).Count | Should -Be 0
+        Should -Invoke Get-RaCachedFacts -ModuleName RemoteAccess -Times 0 -ParameterFilter { $Path -like "$env:SystemRoot\*" }
+    }
+    It 'groups hits passed in with -Hits without scanning again' {
+        $hit = [pscustomobject]@{ ToolId = 'aeroadmin'; ToolName = 'AeroAdmin'; Trusted = $false; Kind = 'Portable'; Source = 'File in a user folder'; Matched = "file name 'AeroAdmin.exe'"; Path = 'C:\d\AeroAdmin.exe'; InstallDate = ''; Running = $false; Signer = ''; SignatureStatus = '' }
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat -Hits @($hit))
+        $t[0].Id | Should -Be 'aeroadmin'
+        Should -Invoke Get-RaProcess -ModuleName RemoteAccess -Times 0
+    }
+    It 'formats a tool for the technician' {
+        $t = [pscustomobject]@{ Name = 'AnyDesk'; Kinds = @('Installed', 'Service'); InstallDate = '2026-12-10'; Running = $true; Signer = 'AnyDesk Software GmbH' }
+        Format-RemoteAccessTool -Tool $t | Should -Be 'AnyDesk (Installed, Service); since 2026-12-10; running now; signed by AnyDesk Software GmbH'
+    }
+}
+
+Describe 'Get-RaPortableCandidate' {
+    BeforeAll {
+        $script:root = Join-Path $TestDrive 'Downloads'
+        New-Item -ItemType Directory -Path (Join-Path $script:root 'sub\deeper') -Force | Out-Null
+        foreach ($f in 'a.exe', 'b.txt', 'sub\c.exe', 'sub\deeper\d.exe') { Set-Content -LiteralPath (Join-Path $script:root $f) -Value 'x' }
+    }
+    It 'lists executables at the top level and in direct subfolders only' {
+        $names = @(Get-RaPortableCandidate -Roots @($script:root) | ForEach-Object { $_.Name } | Sort-Object)
+        $names | Should -Be @('a.exe', 'c.exe')
+    }
+    It 'stops at the total cap and skips files over the size cap' {
+        @(Get-RaPortableCandidate -Roots @($script:root) -MaxTotal 1).Count | Should -Be 1
+        @(Get-RaPortableCandidate -Roots @($script:root) -MaxBytes 1).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-RaCachedFacts' {
+    BeforeEach {
+        Clear-RaFactsCache
+        Mock Get-RaFileFacts -ModuleName RemoteAccess { [pscustomobject]@{ Signer = 'S'; SignatureStatus = 'Valid'; Product = 'P'; OriginalName = 'O' } }
+        $script:file = Join-Path $TestDrive 'tool.exe'
+        Set-Content -LiteralPath $script:file -Value 'one'
+    }
+    It 'checks a file once until it changes' {
+        $null = Get-RaCachedFacts -Path $script:file
+        (Get-RaCachedFacts -Path $script:file).Signer | Should -Be 'S'
+        Should -Invoke Get-RaFileFacts -ModuleName RemoteAccess -Times 1 -Exactly
+        Set-Content -LiteralPath $script:file -Value 'a longer content'
+        $null = Get-RaCachedFacts -Path $script:file
+        Should -Invoke Get-RaFileFacts -ModuleName RemoteAccess -Times 2 -Exactly
+    }
+    It 'returns null for a missing file' {
+        Get-RaCachedFacts -Path (Join-Path $TestDrive 'missing.exe') | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-RaUserFolder' {
+    It 'returns each profile''s Downloads, Desktop and Temp folders once' {
+        $script:prof = Join-Path $TestDrive 'Users\Someone'
+        foreach ($d in 'Downloads', 'Desktop', 'AppData\Local\Temp') { New-Item -ItemType Directory -Path (Join-Path $script:prof $d) -Force | Out-Null }
+        Mock Get-RaUserProfile -ModuleName RemoteAccess { [pscustomobject]@{ Sid = 'S-1-5-21-1-2-3-1001'; Path = $script:prof } }
+        Mock Get-ShellFolderValue -ModuleName RemoteAccess { $null }
+        Mock Get-UserDownloadsFolder -ModuleName RemoteAccess { Join-Path $script:prof 'Downloads' }
+        $f = @(Get-RaUserFolder)
+        foreach ($d in 'Downloads', 'Desktop', 'AppData\Local\Temp') { $f | Should -Contain (Join-Path $script:prof $d) }
+        @($f | Where-Object { $_ -eq (Join-Path $script:prof 'Downloads') }).Count | Should -Be 1
+        @(Get-RaUserFolder -Kind DesktopDownloads) | Should -Not -Contain (Join-Path $script:prof 'AppData\Local\Temp')
+    }
+}
