@@ -7,6 +7,7 @@
     NeedsNet = $true
     MayReboot = $true
     MaxMinutes = 480
+    DependsOn = @('WU.Repair')
     Detect = { param($Ctx)
         if (-not (& $Ctx.TestInternet)) { return @{ Applies = $true; Why = 'Cannot check for Windows updates without internet.' } }
         $note = Get-WuPolicyNote

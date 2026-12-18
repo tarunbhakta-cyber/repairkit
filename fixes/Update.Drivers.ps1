@@ -7,6 +7,7 @@
     NeedsNet = $true
     MayReboot = $true
     MaxMinutes = 240
+    DependsOn = @('WU.Repair')
     Detect = { param($Ctx)
         if (-not (& $Ctx.TestInternet)) { return @{ Applies = $true; Why = 'Cannot check for driver updates without internet.' } }
         $displayAllowed = -not ([string]$Ctx['Mode'] -eq 'NewPC' -and [bool]$Ctx['VendorSuppliedDisplay'])

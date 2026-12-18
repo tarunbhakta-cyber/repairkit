@@ -28,7 +28,7 @@ $here = Split-Path -Parent $PSCommandPath
 $kitVersion = $null
 $versionFile = Join-Path $here 'VERSION'
 if (Test-Path -LiteralPath $versionFile) { $kitVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
-foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache', 'WindowsUpdate', 'Defender') {
+foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache', 'WindowsUpdate', 'Defender', 'WindowsRepair', 'WinGet') {
     Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
 }
 if (-not $FixesPath) { $FixesPath = Join-Path $here 'fixes' }
@@ -195,6 +195,10 @@ try {
             Mode = 'Repair'
             IncludeFeatureUpdates = $false
             SessionDirectory = $session.Directory
+            Findings = $findings
+            ToolsDir = (Join-Path $here 'tools')
+            ToolCatalogPath = $toolCatalog
+            GetTool = { param($Id) Get-KitTool -Id $Id -CacheRoot $CacheRoot -CatalogPath $toolCatalog -Offline:(-not (Test-Internet)) }
         }
         foreach ($id in $candidates) {
             $f = $library | Where-Object { $_.Id -eq $id } | Select-Object -First 1

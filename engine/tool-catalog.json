@@ -20,6 +20,26 @@
       "verify": { "type": "sha256", "sha256": "a69ea83adb53a9c4361b96734b901d8051c78d4817d1b4988c1d662b2b39eb96" },
       "version": "1.8.2",
       "maxAgeHours": 24
+    },
+    {
+      "id": "ms.appinstaller",
+      "title": "App Installer (winget) for Windows",
+      "url": "https://aka.ms/getwinget",
+      "fileName": "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle",
+      "hosts": [ "aka.ms", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com" ],
+      "verify": { "type": "authenticode", "publisher": "Microsoft Corporation" },
+      "version": null,
+      "maxAgeHours": 168
+    },
+    {
+      "id": "ms.winget-client",
+      "title": "Microsoft.WinGet.Client PowerShell module",
+      "url": "https://www.powershellgallery.com/api/v2/package/Microsoft.WinGet.Client/1.30.320",
+      "fileName": "microsoft.winget.client.1.30.320.nupkg",
+      "hosts": [ "www.powershellgallery.com", "cdn.powershellgallery.com" ],
+      "verify": { "type": "sha256", "sha256": "6cffac6e5ddc61d10512e9b03235df2578825327b92a76d9b24ddf43ab33e8d9" },
+      "version": "1.30.320",
+      "maxAgeHours": 168
     }
   ]
 }

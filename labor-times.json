@@ -23,6 +23,17 @@
       "Update Defender definitions": 5,
       "Quick scan": 15,
       "Full scan": 30
+    },
+    "WU.Repair": {
+      "Reset Windows Update components": 20,
+      "Repair the component store online": 30,
+      "Repair the component store from installation media": 30,
+      "Reinstall Windows through Windows Update": 30,
+      "In-place repair upgrade from installation media": 60
+    },
+    "Update.Apps": {
+      "Repair winget": 15,
+      "Choose and update apps": 20
     }
   }
 }
