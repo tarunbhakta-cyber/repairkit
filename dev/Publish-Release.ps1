@@ -45,7 +45,10 @@ if (Get-Command gh -ErrorAction SilentlyContinue) {
     if ($r.ExitCode -ne 0) { Write-Host "gh release create failed: $($r.Output)" -ForegroundColor Red; exit 1 }
     $e = Invoke-Tool -FilePath 'gh' -ArgumentList @('release', 'edit', "v$version", '--repo', "$Owner/$Repo", '--draft=false') -TimeoutSec 120
     if ($e.ExitCode -ne 0) { Write-Host "The draft release v$version was created but could not be published: $($e.Output)" -ForegroundColor Red; exit 1 }
-    Write-Host ([string]$r.Output)
+    # 'gh release create --draft' prints the draft URL; the published one comes from 'gh release edit'.
+    $url = ([string]$e.Output).Trim()
+    if ($url -notmatch '^https://') { $url = "https://github.com/$Owner/$Repo/releases/tag/v$version" }
+    Write-Host "Published: $url" -ForegroundColor Green
 } else {
     $token = $env:GITHUB_TOKEN
     if (-not $token) {
