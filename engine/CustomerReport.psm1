@@ -121,6 +121,68 @@ function Write-AtomicFile {
     }
 }
 
+function Read-ReportJson {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try { return ([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { return $null }
+}
+
+# Spec E. Built from the session's state files so it appears even when a fix was declined,
+# run unattended or never selected. Only the final outcome recorded in the files is believed:
+# nothing is called removed or undone unless the file says so. Shop (trusted) tools are never shown.
+function Get-RemoteAccessReportSection {
+    param($Session)
+    $dir = [string](Get-PropValue $Session 'Directory')
+    if (-not $dir) { return $null }
+    $scan = Read-ReportJson (Join-Path $dir 'scam-scan.json')
+    $remote = Read-ReportJson (Join-Path $dir 'remote-access.json')
+    $check = Read-ReportJson (Join-Path $dir 'scam-check.json')
+    $remoteTools = Get-PropValue $remote 'tools'
+    $tools = New-Object System.Collections.Generic.List[object]
+    $recs = New-Object System.Collections.Generic.List[string]
+    foreach ($t in @(Get-PropValue $scan 'tools')) {
+        if ($null -eq $t -or [bool](Get-PropValue $t 'trusted')) { continue }
+        $rec = Get-PropValue $remoteTools ([string](Get-PropValue $t 'id'))
+        $decision = [string](Get-PropValue $rec 'decision')
+        $outcome = [string](Get-PropValue $rec 'outcome')
+        $name = [string](Get-PropValue $t 'name')
+        $status = 'Not removed'
+        if ($decision -eq 'approved' -and $outcome -eq 'Removed') { $status = 'Removed' }
+        elseif ($decision -eq 'approved' -and $outcome -eq 'Failed') {
+            $status = 'Could not be removed - see recommendations below'
+            $recs.Add("$name could not be removed. Further service is recommended.")
+        }
+        elseif ($decision -eq 'declined') { $status = 'Kept at your request' }
+        $tools.Add([pscustomobject]@{ Name = $name; Status = $status })
+    }
+    $done = New-Object System.Collections.Generic.List[string]
+    $items = Get-PropValue $check 'items'
+    if ($items) {
+        foreach ($p in $items.PSObject.Properties) {
+            $o = [string](Get-PropValue $p.Value 'outcome')
+            $text = [string](Get-PropValue $p.Value 'doneText')
+            if ($o -eq 'Done' -and $text -and -not $done.Contains($text)) { $done.Add($text) }
+            elseif ($o -eq 'Failed') {
+                $title = [string](Get-PropValue $p.Value 'title')
+                $r = [string](Get-PropValue $p.Value 'reportText')
+                if (-not $r -and $title) { $r = "$title - this could not be changed. Further service is recommended." }
+                if ($r -and -not $recs.Contains($r)) { $recs.Add($r) }
+            }
+        }
+    }
+    foreach ($s in @(Get-PropValue $scan 'signs')) {
+        if ($null -eq $s -or [string](Get-PropValue $s 'action')) { continue }
+        $text = [string](Get-PropValue $s 'reportText')
+        if ($text -and -not $recs.Contains($text)) { $recs.Add($text) }
+    }
+    if ($tools.Count -eq 0 -and $done.Count -eq 0 -and $recs.Count -eq 0) { return $null }
+    $warning = ''
+    if ($tools.Count -gt 0) {
+        $warning = 'If you did not install this program yourself, someone may have been able to access this computer. Microsoft and other companies never call you uninvited to fix your computer. Change your passwords (email and banking first) from a safe device, and contact your bank if you shared payment details or allowed a payment.'
+    }
+    [pscustomobject]@{ Tools = $tools.ToArray(); Done = $done.ToArray(); Warning = $warning; Recommendations = $recs.ToArray() }
+}
+
 function Write-CustomerReport {
     [CmdletBinding()]
     param(
@@ -164,6 +226,10 @@ function Write-CustomerReport {
         if ($note) { $attention.Add("$($r.Title): $note") }
     }
 
+    $scamSection = Get-RemoteAccessReportSection -Session $Session
+    if ($scamSection) { foreach ($a in @($scamSection.Recommendations)) { $attention.Add([string]$a) } }
+    $showScam = $scamSection -and (@($scamSection.Tools).Count -gt 0 -or @($scamSection.Done).Count -gt 0)
+
     $stateText = 'Service in progress'
     if ($Final) { $stateText = 'Service completed' }
     $date = Get-Date -Format 'MMMM d, yyyy h:mm tt'
@@ -185,6 +251,20 @@ function Write-CustomerReport {
         [void]$sb.Append("<tr><td><b>$(& $enc $row.Title)</b><div class='muted'>$(& $enc $row.Summary)</div></td><td>$(& $enc $row.Status)</td><td class='labor'>$(& $enc (Format-Labor $row.Minutes))</td></tr>")
     }
     [void]$sb.Append("</table><div class='total'>Total labor: $(& $enc (Format-Labor $total))</div>")
+    if ($showScam) {
+        [void]$sb.Append("<h2>Remote access check</h2>")
+        if (@($scamSection.Tools).Count -gt 0) {
+            [void]$sb.Append("<table><tr><th>Remote-control program found</th><th>Result</th></tr>")
+            foreach ($t in @($scamSection.Tools)) { [void]$sb.Append("<tr><td>$(& $enc $t.Name)</td><td>$(& $enc $t.Status)</td></tr>") }
+            [void]$sb.Append("</table>")
+        }
+        if ($scamSection.Warning) { [void]$sb.Append("<p><b>$(& $enc $scamSection.Warning)</b></p>") }
+        if (@($scamSection.Done).Count -gt 0) {
+            [void]$sb.Append("<ul>")
+            foreach ($d in @($scamSection.Done)) { [void]$sb.Append("<li>$(& $enc $d)</li>") }
+            [void]$sb.Append("</ul>")
+        }
+    }
     if ($attention.Count -gt 0) {
         [void]$sb.Append("<h2>Recommendations</h2><ul>")
         foreach ($a in $attention) { [void]$sb.Append("<li>$(& $enc $a)</li>") }
@@ -205,6 +285,13 @@ function Write-CustomerReport {
         [void]$txt.AppendLine("   $($row.Summary)")
     }
     [void]$txt.AppendLine("Total labor: $(Format-Labor $total)")
+    if ($showScam) {
+        [void]$txt.AppendLine('')
+        [void]$txt.AppendLine('Remote access check:')
+        foreach ($t in @($scamSection.Tools)) { [void]$txt.AppendLine(" - $($t.Name): $($t.Status)") }
+        if ($scamSection.Warning) { [void]$txt.AppendLine($scamSection.Warning) }
+        foreach ($d in @($scamSection.Done)) { [void]$txt.AppendLine(" - $d") }
+    }
     if ($attention.Count -gt 0) {
         [void]$txt.AppendLine('')
         [void]$txt.AppendLine('Recommendations:')

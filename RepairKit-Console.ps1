@@ -28,7 +28,7 @@ $here = Split-Path -Parent $PSCommandPath
 $kitVersion = $null
 $versionFile = Join-Path $here 'VERSION'
 if (Test-Path -LiteralPath $versionFile) { $kitVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
-foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache', 'WindowsUpdate', 'Defender', 'WindowsRepair', 'WinGet') {
+foreach ($m in 'Common', 'Snapshot', 'Session', 'FixLibrary', 'FixRunner', 'Safety', 'CustomerReport', 'ToolCache', 'WindowsUpdate', 'Defender', 'WindowsRepair', 'WinGet', 'RemoteAccess', 'ScamSigns') {
     Import-Module (Join-Path $here "engine\$m.psm1") -Force -Global
 }
 if (-not $FixesPath) { $FixesPath = Join-Path $here 'fixes' }
@@ -181,18 +181,32 @@ try {
         $session.Attention = @(@($flags.BackupNow) + @($flags.Bench) | Where-Object { $_ } | ForEach-Object { "Hardware check: $_" })
         Save-RepairSession $session
         Write-Host "Most likely cause: $($doc.topCause) (confidence $($doc.confidence))" -ForegroundColor Yellow
+        # Remote access and scam check (live, read-only). An error here never stops the session.
+        try {
+            $scam = Invoke-ScamScan -SessionDirectory $session.Directory
+            Write-ActionLog -Session $session -Record @{ type = 'scam-scan'; alert = [bool]$scam.Alert; tools = @($scam.Tools | ForEach-Object { [string]$_.Id }); signs = @($scam.Signs | ForEach-Object { [string]$_.Key }) }
+            foreach ($line in @($scam.Banner)) { Write-Host $line -ForegroundColor Red }
+            if (-not $scam.Alert) { Write-Host 'Remote access check: nothing suspicious found.' -ForegroundColor Green }
+            foreach ($k in @($scam.FindingKeys)) { $findings += [pscustomobject]@{ Key = $k; Cause = 'Remote access / scam'; Score = 0; Text = $k } }
+        } catch {
+            Write-Host "Remote access check could not run: $($_.Exception.Message)" -ForegroundColor Yellow
+            try { Write-ActionLog -Session $session -Record @{ type = 'scam-scan'; error = [string]$_.Exception.Message } } catch { $null = $_ }
+        }
     }
 
     # ---- Choose fixes (tech approves) ----
     if (-not $Resume) {
         $recommended = @(Get-RecommendedFixIds -Library $library -FindingKeys @($findings | ForEach-Object { $_.Key }))
         $candidates = @(@($recommended) + @($Fix) | Where-Object { $_ } | Select-Object -Unique)
+        # Remote tools and scam changes are handled before anything else (Ruling 19).
+        $candidates = @(@($candidates | Where-Object { $_ -like 'Security.*' }) + @($candidates | Where-Object { $_ -notlike 'Security.*' }))
         $selectedIds = @()
         $knownCount = 0
         # Detect needs the same basic context keys a run gives it (it reads TestInternet, Mode and so on).
         $detectContext = @{
             TestInternet = { Test-Internet }
             Mode = 'Repair'
+            Unattended = [bool]$Yes
             IncludeFeatureUpdates = $false
             SessionDirectory = $session.Directory
             Findings = $findings
@@ -281,6 +295,7 @@ try {
         GetTool = { param($Id) Get-KitTool -Id $Id -CacheRoot $CacheRoot -CatalogPath $toolCatalog -Offline:(-not (Test-Internet)) }
         Findings = $findings
         Mode = 'Repair'
+        Unattended = [bool]$Yes
         IncludeFeatureUpdates = $false
         SessionStartedAt = [string]$session.StartedAt
     }

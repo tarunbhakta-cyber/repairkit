@@ -228,3 +228,95 @@ Describe 'Merge-LaborTable' {
         $m.scan.Full | Should -Be 60
     }
 }
+
+Describe 'Remote access check section' {
+    BeforeAll {
+        $script:warning = 'If you did not install this program yourself, someone may have been able to access this computer. Microsoft and other companies never call you uninvited to fix your computer. Change your passwords (email and banking first) from a safe device, and contact your bank if you shared payment details or allowed a payment.'
+        function New-ScamSession {
+            param([object[]]$Tools = @(), $Remote = $null, $Check = $null, [object[]]$Signs = @())
+            $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $scan = [ordered]@{ at = '2026-12-18T10:00:00'; tools = @($Tools); signs = @($Signs) }
+            Set-Content -LiteralPath (Join-Path $dir 'scam-scan.json') -Value (ConvertTo-Json -InputObject $scan -Depth 6) -Encoding UTF8
+            if ($Remote) { Set-Content -LiteralPath (Join-Path $dir 'remote-access.json') -Value (ConvertTo-Json -InputObject $Remote -Depth 6) -Encoding UTF8 }
+            if ($Check) { Set-Content -LiteralPath (Join-Path $dir 'scam-check.json') -Value (ConvertTo-Json -InputObject $Check -Depth 6) -Encoding UTF8 }
+            $s = New-ReportSession
+            $s | Add-Member -NotePropertyName Directory -NotePropertyValue $dir
+            $s.CustomerReportPath = $null
+            $s
+        }
+        function Get-Section { param($Session) & (Get-Module CustomerReport) { param($x) Get-RemoteAccessReportSection -Session $x } $Session }
+        $script:anyTool = @{ id = 'anydesk'; name = 'AnyDesk'; trusted = $false; kinds = @('Installed'); installDate = '2026-12-10'; running = $true; signer = ''; evidence = @() }
+        $script:shopTool = @{ id = 'kaseya'; name = 'Kaseya agent'; trusted = $true; kinds = @('Service'); installDate = ''; running = $true; signer = ''; evidence = @() }
+    }
+
+    It 'shows each tool with its status and the warning, in html and txt' {
+        $tv = @{ id = 'teamviewer'; name = 'TeamViewer'; trusted = $false; kinds = @('Portable'); installDate = ''; running = $false; signer = ''; evidence = @() }
+        $sc = @{ id = 'screenconnect'; name = 'ScreenConnect'; trusted = $false; kinds = @('Service'); installDate = ''; running = $false; signer = ''; evidence = @() }
+        $remote = @{ asked = $true; unattended = $false; tools = @{
+            anydesk = @{ name = 'AnyDesk'; decision = 'approved'; outcome = 'Removed'; text = '' }
+            teamviewer = @{ name = 'TeamViewer'; decision = 'declined'; outcome = 'Kept'; text = '' }
+            screenconnect = @{ name = 'ScreenConnect'; decision = 'approved'; outcome = 'Failed'; text = 'exit code 1603' } } }
+        $s = New-ScamSession -Tools @($script:anyTool, $tv, $sc, $script:shopTool) -Remote $remote
+        $html = Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder (Split-Path $s.Directory) -Final
+        $c = Get-Content -LiteralPath $html -Raw
+        $c | Should -Match 'Remote access check'
+        $c | Should -Match 'AnyDesk</td><td>Removed'
+        $c | Should -Match 'TeamViewer</td><td>Kept at your request'
+        $c | Should -Match 'ScreenConnect</td><td>Could not be removed - see recommendations below'
+        $c | Should -Not -Match 'Kaseya'
+        $c | Should -Not -Match '1603'
+        $t = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($html, '.txt')) -Raw
+        $t | Should -Match ([regex]::Escape($script:warning))
+        $t | Should -Match 'AnyDesk: Removed'
+    }
+    It 'shows Not removed when the tool was never reviewed or the run was unattended' {
+        (Get-Section (New-ScamSession -Tools @($script:anyTool))).Tools[0].Status | Should -Be 'Not removed'
+        $remote = @{ asked = $true; unattended = $true; tools = @{ anydesk = @{ name = 'AnyDesk'; decision = 'not-asked'; outcome = 'NotRemoved'; text = '' } } }
+        (Get-Section (New-ScamSession -Tools @($script:anyTool) -Remote $remote)).Tools[0].Status | Should -Be 'Not removed'
+    }
+    It 'lists the changes undone in plain words and report-only items under Recommendations' {
+        $check = @{ asked = $true; unattended = $false; items = @{
+            'rdp|rdp' = @{ rule = 'rdp'; title = 'Remote Desktop is turned on'; action = 'DisableRdp'; decision = 'approved'; outcome = 'Done'; text = ''; doneText = 'Turned off Remote Desktop.'; reportText = '' }
+            'proxy|k' = @{ rule = 'proxy'; title = 'Web proxy is set'; action = 'RemoveProxy'; decision = 'declined'; outcome = 'Kept'; text = ''; doneText = 'Removed a proxy setting that could redirect web traffic.'; reportText = '' } } }
+        $signs = @(@{ key = 'bitlocker-recent|bitlocker'; rule = 'bitlocker-recent'; category = 'LockOut'; severity = 'Warn'; title = 'x'; evidence = 'y'; action = ''; reportText = 'Drive encryption (BitLocker) was turned on recently.'; doneText = '' })
+        $sec = Get-Section (New-ScamSession -Check $check -Signs $signs)
+        $sec.Done | Should -Be @('Turned off Remote Desktop.')
+        $sec.Warning | Should -Be ''
+        @($sec.Tools).Count | Should -Be 0
+        $sec.Recommendations | Should -Be @('Drive encryption (BitLocker) was turned on recently.')
+        $s = New-ScamSession -Check $check -Signs $signs
+        $c = Get-Content -LiteralPath (Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder (Split-Path $s.Directory)) -Raw
+        $c | Should -Match 'Turned off Remote Desktop\.'
+        $c | Should -Not -Match 'proxy setting'
+        $c | Should -Match '(?s)Recommendations.*Drive encryption \(BitLocker\) was turned on recently\.'
+    }
+    It 'adds nothing when only the shop tool was found, or there is no session folder' {
+        New-Item -ItemType Directory -Path (Join-Path $TestDrive 'plain') -Force | Out-Null
+        Get-Section (New-ScamSession -Tools @($script:shopTool)) | Should -BeNullOrEmpty
+        Get-Section (New-ReportSession) | Should -BeNullOrEmpty
+        $c = Get-Content -LiteralPath (Write-CustomerReport -Session (New-ReportSession) -LaborTable (New-Labor) -Folder (Join-Path $TestDrive 'plain')) -Raw
+        $c | Should -Not -Match 'Remote access check'
+    }
+    It 'tolerates a damaged state file' {
+        $s = New-ScamSession -Tools @($script:anyTool)
+        Set-Content -LiteralPath (Join-Path $s.Directory 'remote-access.json') -Value '{ not json'
+        (Get-Section $s).Tools[0].Status | Should -Be 'Not removed'
+    }
+    It 'never names files, scripts or the kit in the section' {
+        $s = New-ScamSession -Tools @($script:anyTool)
+        $c = Get-Content -LiteralPath (Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder (Split-Path $s.Directory) -Final) -Raw
+        $c | Should -Not -Match '(?i)RepairKit|\bscripts?\b|automat|\.json|[A-Z]:\\'
+    }
+    It 'does not list a failed or unchecked change as done, and recommends service instead' {
+        $check = @{ asked = $true; unattended = $false; items = @{
+            'rdp|rdp' = @{ rule = 'rdp'; title = 'Remote Desktop is turned on'; action = 'DisableRdp'; decision = 'approved'; outcome = 'Failed'; runOutcome = 'Done'; text = 'still present after the change'; doneText = 'Turned off Remote Desktop.'; reportText = '' } } }
+        $sec = Get-Section (New-ScamSession -Check $check)
+        @($sec.Done).Count | Should -Be 0
+        $sec.Recommendations | Should -Be @('Remote Desktop is turned on - this could not be changed. Further service is recommended.')
+    }
+    It 'never claims a tool was removed when the file does not say so' {
+        $remote = @{ asked = $true; unattended = $false; tools = @{ anydesk = @{ name = 'AnyDesk'; decision = 'approved'; outcome = 'NotRemoved'; text = '' } } }
+        (Get-Section (New-ScamSession -Tools @($script:anyTool) -Remote $remote)).Tools[0].Status | Should -Be 'Not removed'
+    }
+}
