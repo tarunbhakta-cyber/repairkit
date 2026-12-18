@@ -18,6 +18,10 @@ Describe 'Update.Apps definition' {
         @($script:fix.Steps | Where-Object { $_.ContainsKey('Confirm') -and $_.Confirm }).Count | Should -Be 0
         $script:fix.ContainsKey('Snapshot') | Should -BeFalse
     }
+    It 'marks the winget repair as preparatory only' {
+        $script:fix.Steps[0].Preparatory | Should -BeTrue
+        $script:fix.Steps[1].ContainsKey('Preparatory') | Should -BeFalse
+    }
 }
 
 Describe 'Update.Apps checks are read-only' {
@@ -30,6 +34,7 @@ Describe 'Update.Apps checks are read-only' {
         Mock Test-RunningAsSystem { $false }
         Mock Find-WinGetExe { $script:exe }
         Mock Get-WinGetClientModulePath { $script:psd1 }
+        Mock Get-WinGetPinnedIds { @() }
         $script:ctx = @{ SessionDirectory = (New-Dir); TestInternet = { $true }; GetTool = { param($Id) throw 'mocked away' }; ToolCatalogPath = 'c.json' }
     }
     Context 'Detect' {
@@ -60,6 +65,26 @@ Describe 'Update.Apps checks are read-only' {
             $d.Applies | Should -BeTrue
             $d.Why | Should -Match '1 app update\(s\) available: Git'
             Should -Invoke Get-WinGetUpgradable -ParameterFilter { $ModulePath -eq $script:psd1 }
+        }
+        It 'does not count pinned apps, and does not apply when every app with an update is pinned' {
+            Mock Get-WinGetUpgradable { @(
+                [pscustomobject]@{ Id = 'Git.Git'; Name = 'Git'; InstalledVersion = '2.40.0'; AvailableVersion = '2.47.1'; Source = 'winget' },
+                [pscustomobject]@{ Id = '7zip.7zip'; Name = '7-Zip'; InstalledVersion = '23.01'; AvailableVersion = '24.09'; Source = 'winget' }
+            ) }
+            Mock Get-WinGetPinnedIds { @('7zip.7zip') }
+            $d = & $script:fix.Detect $script:ctx
+            $d.Applies | Should -BeTrue
+            $d.Why | Should -Match '^1 app update\(s\) available: Git$'
+            Should -Invoke Get-WinGetPinnedIds -ParameterFilter { $Exe -eq 'C:\w\winget.exe' -and (@($Ids) -join ',') -eq 'Git.Git,7zip.7zip' }
+            Mock Get-WinGetPinnedIds { @('7zip.7zip', 'Git.Git') }
+            $d = & $script:fix.Detect $script:ctx
+            $d.Applies | Should -BeFalse
+            $d.Why | Should -Match 'pinned to its current version: Git; 7-Zip'
+        }
+        It 'counts every app when the pins cannot be read' {
+            Mock Get-WinGetUpgradable { @([pscustomobject]@{ Id = 'Git.Git'; Name = 'Git'; InstalledVersion = '2.40.0'; AvailableVersion = '2.47.1'; Source = 'winget' }) }
+            Mock Get-WinGetPinnedIds { throw 'winget pin list failed (exit 1).' }
+            (& $script:fix.Detect $script:ctx).Applies | Should -BeTrue
         }
         It 'still applies, with the reason, when the apps cannot be listed' {
             Mock Get-WinGetClientModulePath { throw 'The Microsoft.WinGet.Client module is not available: offline' }

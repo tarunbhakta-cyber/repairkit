@@ -220,6 +220,26 @@ Describe 'Get-RunningAppIds' {
     It 'ignores apps with no uninstall entry' {
         @(Get-RunningAppIds -Packages @(New-Pkg 'X.Y' 'Unknown')).Count | Should -Be 0
     }
+    It 'never matches on shared Common Files folders (Office ClickToRun service)' {
+        $script:c2r = Join-Path $env:CommonProgramFiles 'Microsoft Shared\ClickToRun'
+        Mock Get-ArpEntry -ModuleName WinGet { @([pscustomobject]@{ DisplayName = 'Microsoft 365'; InstallLocation = ''; DisplayIcon = "$script:c2r\OfficeClickToRun.exe,0" }) }
+        Mock Get-Process -ModuleName WinGet { @([pscustomobject]@{ Path = "$script:c2r\OfficeClickToRun.exe" }) }
+        @(Get-RunningAppIds -Packages @(New-Pkg 'Microsoft.Office' 'Microsoft 365')).Count | Should -Be 0
+    }
+    It 'never matches on a profile root, the profiles folder or the per-user Programs root (any case)' {
+        $script:prog = Join-Path $env:LOCALAPPDATA 'Programs'
+        $script:profilesDir = Split-Path -Parent $env:USERPROFILE
+        Mock Get-ArpEntry -ModuleName WinGet { @(
+            [pscustomobject]@{ DisplayName = 'Per User'; InstallLocation = $script:prog.ToUpperInvariant(); DisplayIcon = '' },
+            [pscustomobject]@{ DisplayName = 'Profile App'; InstallLocation = ''; DisplayIcon = (Join-Path $env:USERPROFILE 'app.exe') },
+            [pscustomobject]@{ DisplayName = 'Users App'; InstallLocation = $script:profilesDir; DisplayIcon = '' }
+        ) }
+        Mock Get-Process -ModuleName WinGet { @([pscustomobject]@{ Path = (Join-Path $script:prog 'Other\other.exe') }) }
+        @(Get-RunningAppIds -Packages @((New-Pkg 'Per.User' 'Per User'), (New-Pkg 'Profile.App' 'Profile App'), (New-Pkg 'Users.App' 'Users App'))).Count | Should -Be 0
+        Mock Get-Process -ModuleName WinGet { @([pscustomobject]@{ Path = (Join-Path $script:prog 'PerUser\peruser.exe') }) }
+        Mock Get-ArpEntry -ModuleName WinGet { @([pscustomobject]@{ DisplayName = 'Per User'; InstallLocation = (Join-Path $script:prog 'PerUser'); DisplayIcon = '' }) }
+        @(Get-RunningAppIds -Packages @(New-Pkg 'Per.User' 'Per User')) | Should -Be @('Per.User')
+    }
 }
 
 Describe 'Update-WinGetApp' {
@@ -330,6 +350,19 @@ Describe 'Invoke-WinGetAppRound' {
         $r.Updated | Should -Be 0
         (Read-AppsState -SessionDirectory $script:dir).asked | Should -BeTrue
     }
+    It 'records the installed version seen when each app was offered' {
+        Invoke-WinGetAppRound -Exe 'w.exe' -ModulePath 'm' -SessionDirectory $script:dir -Confirm $script:confirm | Out-Null
+        $s = Read-AppsState -SessionDirectory $script:dir
+        $s.seen['Git.Git'] | Should -Be '1.0'
+        $s.seen['Mozilla.Firefox'] | Should -Be '1.0'
+    }
+    It 'stops the round after an installer that started a restart (0x8A15010B)' {
+        Mock Update-WinGetApp -ModuleName WinGet { [pscustomobject]@{ Id = $Id; ExitCode = -1978334965; Outcome = 'UpdatedRestart'; Ok = $true; Reboot = $true; Text = 'updated; the installer started a restart' } }
+        $r = Invoke-WinGetAppRound -Exe 'w.exe' -ModulePath 'm' -SessionDirectory $script:dir -Confirm $script:confirm
+        $r.NeedsReboot | Should -BeTrue
+        Should -Invoke Update-WinGetApp -ModuleName WinGet -Times 1
+        Should -Invoke Update-WinGetApp -ModuleName WinGet -Times 0 -ParameterFilter { $Id -eq 'Google.Chrome' }
+    }
 }
 
 Describe 'Test-WinGetAppsDone' {
@@ -371,5 +404,55 @@ Describe 'Test-WinGetAppsDone' {
         $v = Test-WinGetAppsDone -ModulePath 'm' -SessionDirectory (New-Dir)
         $v.Passed | Should -BeFalse
         $v.Detail | Should -Match 'not been reviewed'
+    }
+    It 'fails, naming the open apps, when nothing was updated because every chosen app was open' {
+        $s = Read-AppsState -SessionDirectory $script:dir
+        $s.approved = @(); $s.results = @{}
+        $s.excluded['Google.Chrome'] = 'still running'
+        Save-AppsState -SessionDirectory $script:dir -State $s
+        Mock Get-WinGetUpgradable -ModuleName WinGet { @(New-Pkg 'Google.Chrome' 'Google Chrome') }
+        $v = Test-WinGetAppsDone -ModulePath 'm' -SessionDirectory $script:dir
+        $v.Passed | Should -BeFalse
+        $v.Detail | Should -Match 'No app was updated'
+        $v.Detail | Should -Not -Match 'Updated 0 of 0'
+        $v.Report | Should -Be 'Apps not updated because they were in use: Google Chrome.'
+    }
+    It 'passes, saying nothing was offered, when the list was empty when the apps were reviewed' {
+        $s = Read-AppsState -SessionDirectory $script:dir
+        $s.approved = @(); $s.results = @{}
+        Save-AppsState -SessionDirectory $script:dir -State $s
+        Mock Get-WinGetUpgradable -ModuleName WinGet { @() }
+        $v = Test-WinGetAppsDone -ModulePath 'm' -SessionDirectory $script:dir
+        $v.Passed | Should -BeTrue
+        $v.Detail | Should -Match 'No app was offered'
+    }
+    It 'counts a reported update as done when the app is still listed with a new installed version' {
+        $s = Read-AppsState -SessionDirectory $script:dir
+        $s.results['Git.Git'] = @{ outcome = 'Updated'; text = 'updated'; code = 0 }
+        $s.seen['Git.Git'] = '1.0'
+        Save-AppsState -SessionDirectory $script:dir -State $s
+        Mock Get-WinGetUpgradable -ModuleName WinGet { @([pscustomobject]@{ Id = 'Git.Git'; Name = 'Git'; InstalledVersion = '2.0'; AvailableVersion = '2.0.1'; Source = 'winget' }) }
+        $v = Test-WinGetAppsDone -ModulePath 'm' -SessionDirectory $script:dir
+        $v.Passed | Should -BeTrue
+        $v.Detail | Should -Match 'Updated 1 of 1'
+        $v.Detail | Should -Match 'a newer version is still listed: Git'
+        $v.Report | Should -BeNullOrEmpty
+    }
+    It 'keeps a reported update not done when the installed version did not change' {
+        $s = Read-AppsState -SessionDirectory $script:dir
+        $s.results['Git.Git'] = @{ outcome = 'Updated'; text = 'updated'; code = 0 }
+        $s.seen['Git.Git'] = '1.0'
+        Save-AppsState -SessionDirectory $script:dir -State $s
+        Mock Get-WinGetUpgradable -ModuleName WinGet { @(New-Pkg 'Git.Git' 'Git') }
+        $v = Test-WinGetAppsDone -ModulePath 'm' -SessionDirectory $script:dir
+        $v.Passed | Should -BeFalse
+        $v.Detail | Should -Match 'Still outdated: Git'
+    }
+    It 'reads an older session file without the seen versions' {
+        $p = Join-Path $script:dir 'apps-Update.Apps.json'
+        [IO.File]::WriteAllText($p, '{"asked":true,"approved":["Git.Git"],"titles":{"Git.Git":"Git"},"results":{"Git.Git":{"outcome":"Updated","text":"updated","code":0}},"excluded":{},"notes":[]}')
+        (Read-AppsState -SessionDirectory $script:dir).seen.Count | Should -Be 0
+        Mock Get-WinGetUpgradable -ModuleName WinGet { @(New-Pkg 'Git.Git' 'Git') }
+        (Test-WinGetAppsDone -ModulePath 'm' -SessionDirectory $script:dir).Passed | Should -BeFalse
     }
 }

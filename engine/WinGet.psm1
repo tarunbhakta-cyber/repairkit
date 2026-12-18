@@ -195,6 +195,42 @@ function Get-ArpEntry {
     }
 }
 
+# Folders too broad to name one app: the program and data roots, the profiles folder, every profile and its
+# AppData roots (per-user installs go to AppData\Local\Programs\<app>). Read-only; no user name is hard-coded.
+function Get-RunningAppDenyRoot {
+    [CmdletBinding()]
+    param()
+    $roots = New-Object System.Collections.Generic.List[string]
+    foreach ($e in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432, $env:ProgramData, $env:LOCALAPPDATA, $env:APPDATA, $env:SystemRoot, $env:PUBLIC, $env:USERPROFILE)) {
+        if ($e) { $roots.Add([string]$e) }
+    }
+    if ($env:LOCALAPPDATA) { $roots.Add((Join-Path $env:LOCALAPPDATA 'Programs')) }
+    $profilesDir = ''
+    $profiles = @()
+    try {
+        $pl = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction Stop
+        $x = $pl.PSObject.Properties['ProfilesDirectory']
+        if ($x -and $x.Value) { $profilesDir = [Environment]::ExpandEnvironmentVariables([string]$x.Value) }
+        foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $p) { continue }
+            $y = $p.PSObject.Properties['ProfileImagePath']
+            if ($y -and $y.Value) { $profiles += [Environment]::ExpandEnvironmentVariables([string]$y.Value) }
+        }
+    } catch { }
+    if (-not $profilesDir -and $env:PUBLIC) { $profilesDir = Split-Path -Parent $env:PUBLIC }
+    if ($profilesDir) {
+        $roots.Add($profilesDir)
+        $profiles += @(Get-ChildItem -LiteralPath $profilesDir -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
+    if ($env:USERPROFILE) { $profiles += [string]$env:USERPROFILE }
+    foreach ($pr in @($profiles | Where-Object { $_ })) {
+        $roots.Add($pr)
+        foreach ($sub in 'AppData', 'AppData\Local', 'AppData\Roaming', 'AppData\LocalLow', 'AppData\Local\Programs') { $roots.Add((Join-Path $pr $sub)) }
+    }
+    @($roots | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') } | Sort-Object -Unique)
+}
+
 # Heuristic: an app is running when a process runs from the folder its uninstall entry names.
 function Get-RunningAppIds {
     [CmdletBinding()]
@@ -207,7 +243,9 @@ function Get-RunningAppIds {
         if ($x) { $x }
     })
     $sysRoot = ([string]$env:SystemRoot).TrimEnd('\')
-    $deny = @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:LOCALAPPDATA, $env:APPDATA, $sysRoot) | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') })
+    $deny = @(Get-RunningAppDenyRoot)
+    # Shared folders: anything under them belongs to many apps (Office ClickToRun keeps a service running there).
+    $shared = @(@($sysRoot, $env:CommonProgramFiles, ${env:CommonProgramFiles(x86)}, $env:CommonProgramW6432) | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') } | Select-Object -Unique)
     foreach ($pkg in @($Packages)) {
         if ($null -eq $pkg) { continue }
         $dirs = @()
@@ -222,8 +260,11 @@ function Get-RunningAppIds {
         }
         $hit = $false
         foreach ($d in @($dirs | Where-Object { $_ -and $_.Length -gt 3 } | Select-Object -Unique)) {
+            # -contains is case-insensitive for strings.
             if ($deny -contains $d) { continue }
-            if ($sysRoot -and $d.StartsWith($sysRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $under = $false
+            foreach ($s in $shared) { if ($d -eq $s -or $d.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { $under = $true; break } }
+            if ($under) { continue }
             foreach ($p in $procs) { if ($p.StartsWith($d + '\', [StringComparison]::OrdinalIgnoreCase)) { $hit = $true; break } }
             if ($hit) { break }
         }
@@ -249,7 +290,8 @@ function Update-WinGetApp {
 function Read-AppsState {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SessionDirectory)
-    $st = @{ asked = $false; approved = @(); titles = @{}; results = @{}; excluded = @{}; notes = @() }
+    # seen: the installed version listed when each app was offered (absent in older session files).
+    $st = @{ asked = $false; approved = @(); titles = @{}; results = @{}; excluded = @{}; notes = @(); seen = @{} }
     $p = Join-Path $SessionDirectory 'apps-Update.Apps.json'
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $st }
     $doc = $null
@@ -261,7 +303,7 @@ function Read-AppsState {
         $o = $doc.PSObject.Properties[$k]
         if ($o -and $o.Value) { $st[$k] = @($o.Value | ForEach-Object { [string]$_ }) }
     }
-    foreach ($k in 'titles', 'results', 'excluded') {
+    foreach ($k in 'titles', 'results', 'excluded', 'seen') {
         $o = $doc.PSObject.Properties[$k]
         if ($o -and $o.Value) { foreach ($q in $o.Value.PSObject.Properties) { $st[$k][$q.Name] = $q.Value } }
     }
@@ -276,6 +318,9 @@ function Save-AppsState {
         asked = [bool]$State.asked; approved = @($State.approved); titles = $State.titles
         results = $State.results; excluded = $State.excluded; notes = @($State.notes)
     }
+    $seen = @{}
+    if ($State.ContainsKey('seen') -and $State['seen'] -is [hashtable]) { $seen = $State['seen'] }
+    $doc['seen'] = $seen
     [IO.File]::WriteAllText("$p.tmp", (ConvertTo-Json -InputObject $doc -Depth 6), (New-Object Text.UTF8Encoding $false))
     Move-Item -LiteralPath "$p.tmp" -Destination $p -Force
 }
@@ -304,6 +349,7 @@ function Invoke-WinGetAppRound {
     foreach ($p in $list) {
         $id = [string]$p.Id
         $state.titles[$id] = [string]$p.Name
+        $state.seen[$id] = [string]$p.InstalledVersion
         if ($pinned -contains $id) { $state.excluded[$id] = 'pinned'; continue }
         $q = 'Update app: {0} {1} -> {2} ({3})?' -f $p.Name, $p.InstalledVersion, $p.AvailableVersion, $id
         if ($running -contains $id) { $q = "$q It is open now: close it first, then answer yes." }
@@ -329,6 +375,8 @@ function Invoke-WinGetAppRound {
         if ($r.Reboot) { $reboot = $true }
         if (@('Updated', 'UpdatedRestart') -contains [string]$r.Outcome) { $updated++ }
         Save-AppsState -SessionDirectory $SessionDirectory -State $state
+        # 0x8A15010B: the installer has started a restart; installing more apps now could be cut off.
+        if ([int]$r.ExitCode -eq -1978334965) { break }
     }
     @{ NeedsReboot = $reboot; Updated = $updated }
 }
@@ -339,27 +387,58 @@ function Test-WinGetAppsDone {
     $state = Read-AppsState -SessionDirectory $SessionDirectory
     if (-not $state.asked) { return @{ Passed = $false; Detail = 'App updates have not been reviewed yet.'; Report = '' } }
     $nameOf = { param($id) if ($state.titles.ContainsKey($id) -and [string]$state.titles[$id]) { [string]$state.titles[$id] } else { $id } }
-    $ids = @(@(Get-WinGetUpgradable -ModulePath $ModulePath) | ForEach-Object { [string]$_.Id })
+    # A result is a hashtable in this process and a JSON object once read back from the session file.
+    $resultField = { param($id, $name)
+        $v = ''
+        if ($state.results.ContainsKey($id) -and $null -ne $state.results[$id]) {
+            $res = $state.results[$id]
+            if ($res -is [hashtable]) { if ($res.ContainsKey($name)) { $v = [string]$res[$name] } }
+            elseif ($res.PSObject.Properties[$name]) { $v = [string]$res.PSObject.Properties[$name].Value }
+        }
+        $v
+    }
+    $listed = @{}
+    foreach ($u in @(Get-WinGetUpgradable -ModulePath $ModulePath)) { if ($u -and [string]$u.Id) { $listed[[string]$u.Id] = $u } }
     $approved = @($state.approved | Where-Object { $_ })
-    $left = @($approved | Where-Object { $ids -contains $_ })
-    $parts = @("Updated $($approved.Count - $left.Count) of $($approved.Count) chosen app(s).")
+    $left = @()
+    $stillListed = @()
+    foreach ($id in $approved) {
+        if (-not $listed.ContainsKey($id)) { continue }
+        # Some apps stay listed after a good update (their version never matches the source): a reported success
+        # with a changed installed version counts as done.
+        $outcome = & $resultField $id 'outcome'
+        $before = ''
+        if ($state.seen.ContainsKey($id) -and $null -ne $state.seen[$id]) { $before = [string]$state.seen[$id] }
+        $now = ''
+        if ($listed[$id].PSObject.Properties['InstalledVersion'] -and $null -ne $listed[$id].InstalledVersion) { $now = [string]$listed[$id].InstalledVersion }
+        if (@('Updated', 'UpdatedRestart') -contains $outcome -and $before -and $now -and $now -ne $before) { $stillListed += $id; continue }
+        $left += $id
+    }
+    $inUse = @($state.excluded.Keys | Where-Object { $state.excluded[$_] -eq 'still running' } | Sort-Object)
+    $pins = @($state.excluded.Keys | Where-Object { $state.excluded[$_] -eq 'pinned' } | Sort-Object)
+    $parts = @()
+    if ($approved.Count -eq 0) {
+        if ($inUse.Count -gt 0) { $parts += 'No app was updated.' } else { $parts += 'No app was offered for update.' }
+    } else {
+        $parts += "Updated $($approved.Count - $left.Count) of $($approved.Count) chosen app(s)."
+    }
+    if ($stillListed.Count -gt 0) { $parts += "Updated, but a newer version is still listed: $(@($stillListed | ForEach-Object { & $nameOf $_ }) -join '; ')." }
     if ($left.Count -gt 0) {
         $why = @($left | ForEach-Object {
-            $t = ''
-            if ($state.results.ContainsKey($_) -and $state.results[$_].PSObject.Properties['text']) { $t = [string]$state.results[$_].text }
+            $t = & $resultField $_ 'text'
             if ($t) { "$(& $nameOf $_) ($t)" } else { & $nameOf $_ }
         })
         $parts += "Still outdated: $($why -join '; ')."
     }
-    $inUse = @($state.excluded.Keys | Where-Object { $state.excluded[$_] -eq 'still running' } | Sort-Object)
-    $pins = @($state.excluded.Keys | Where-Object { $state.excluded[$_] -eq 'pinned' } | Sort-Object)
     if ($inUse.Count -gt 0) { $parts += "Left because they were open: $(@($inUse | ForEach-Object { & $nameOf $_ }) -join '; ')." }
     if ($pins.Count -gt 0) { $parts += "Pinned, not offered: $(@($pins | ForEach-Object { & $nameOf $_ }) -join '; ')." }
     $parts += @($state.notes)
     $report = @()
     if ($left.Count -gt 0) { $report += "App updates that could not be installed: $(@($left | ForEach-Object { & $nameOf $_ }) -join ', ')." }
     if ($inUse.Count -gt 0) { $report += "Apps not updated because they were in use: $(@($inUse | ForEach-Object { & $nameOf $_ }) -join ', ')." }
-    @{ Passed = ($left.Count -eq 0); Detail = (@($parts | Where-Object { $_ }) -join ' '); Report = ($report -join ' ') }
+    # Nothing was updated because every chosen app was still open: that is not a completed update.
+    $passed = ($left.Count -eq 0) -and -not ($approved.Count -eq 0 -and $inUse.Count -gt 0)
+    @{ Passed = $passed; Detail = (@($parts | Where-Object { $_ }) -join ' '); Report = ($report -join ' ') }
 }
 
 Export-ModuleMember -Function Test-RunningAsSystem, Find-WinGetExe, Get-WinGetResult, Invoke-WinGetWorker, Get-WinGetUpgradable, Get-WinGetClientModulePath, Repair-WinGet, Get-WinGetPinnedIds, Get-ArpEntry, Get-RunningAppIds, Update-WinGetApp, Read-AppsState, Save-AppsState, Invoke-WinGetAppRound, Test-WinGetAppsDone

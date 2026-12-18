@@ -11,7 +11,8 @@
         # Not 'no problem found' as SYSTEM: the Precheck skips the fix with the reason.
         if (Test-RunningAsSystem) { return @{ Applies = $true; Why = 'Running as SYSTEM; app updates need the signed-in user.' } }
         if (-not (& $Ctx.TestInternet)) { return @{ Applies = $true; Why = 'Cannot check app updates without internet.' } }
-        if (-not (Find-WinGetExe)) { return @{ Applies = $true; Why = 'winget is missing or does not run; it is repaired first.' } }
+        $exe = Find-WinGetExe
+        if (-not $exe) { return @{ Applies = $true; Why = 'winget is missing or does not run; it is repaired first.' } }
         if (-not ($Ctx -is [hashtable] -and $Ctx['GetTool'] -is [scriptblock] -and $Ctx['SessionDirectory'])) {
             return @{ Applies = $true; Why = 'App updates are listed when the fix runs.' }
         }
@@ -23,6 +24,12 @@
             return @{ Applies = $true; Why = "App updates could not be listed yet: $($_.Exception.Message)" }
         }
         if ($list.Count -eq 0) { return @{ Applies = $false; Why = 'All apps are up to date.' } }
+        # Pinned apps are never offered: reading the pins changes nothing. If they cannot be read, the round reads them again.
+        $pinned = @()
+        try { $pinned = @(Get-WinGetPinnedIds -Exe ([string]$exe.Path) -Ids @($list | ForEach-Object { [string]$_.Id })) } catch { $pinned = @() }
+        $pinnedApps = @($list | Where-Object { $pinned -contains [string]$_.Id })
+        $list = @($list | Where-Object { $pinned -notcontains [string]$_.Id })
+        if ($list.Count -eq 0) { return @{ Applies = $false; Why = "Every app with an update is pinned to its current version: $(@($pinnedApps | ForEach-Object { $_.Name }) -join '; ')." } }
         $names = @($list | Select-Object -First 8 | ForEach-Object { $_.Name }) -join '; '
         @{ Applies = $true; Why = "$($list.Count) app update(s) available: $names" }
     }
@@ -35,6 +42,8 @@
     Steps = @(
         @{
             Name = 'Repair winget'
+            # Only prepares the app updates: if the technician then declines every app, the fix ends declined.
+            Preparatory = $true
             When = { param($Ctx) $null -eq (Find-WinGetExe) }
             Run = { param($Ctx)
                 $null = Repair-WinGet -GetTool $Ctx.GetTool -SessionDirectory $Ctx.SessionDirectory -CatalogPath $Ctx.ToolCatalogPath
