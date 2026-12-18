@@ -14,7 +14,7 @@ BeforeAll {
             ProcessInfo = @($ProcessIds | ForEach-Object { @{ Id = $_; Path = 'C:\Program Files (x86)\AnyDesk\AnyDesk.exe'; Start = '' } }) }
     }
     $script:entry = [pscustomobject]@{ Kind = 'Installed'; Source = 'Uninstall entry'; Path = 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\AnyDesk'
-        DisplayName = 'AnyDesk'; KeyName = 'AnyDesk'; UninstallString = '"C:\Program Files (x86)\AnyDesk\AnyDesk.exe" --uninstall'; QuietUninstallString = '' }
+        DisplayName = 'AnyDesk'; KeyName = 'AnyDesk'; Scope = 'Machine32'; UninstallString = '"C:\Program Files (x86)\AnyDesk\AnyDesk.exe" --uninstall'; QuietUninstallString = '' }
 }
 
 Describe 'Get-RaUninstallCommand' {
@@ -24,6 +24,8 @@ Describe 'Get-RaUninstallCommand' {
         Mock Get-RaFileFacts -ModuleName RemoteAccess { $script:facts }
         $script:msiName = 'AnyDesk'
         Mock Get-RaMsiProductName -ModuleName RemoteAccess { $script:msiName }
+        $script:reparse = $false
+        Mock Test-RaReparseInChain -ModuleName RemoteAccess { $script:reparse }
     }
     It 'turns an MSI uninstall string into a quiet msiexec /x when the code is the entry key and the product is the tool' {
         $e = [pscustomobject]@{ KeyName = '{11111111-2222-3333-4444-555555555555}'; UninstallString = 'MsiExec.exe /I{11111111-2222-3333-4444-555555555555}'; QuietUninstallString = '' }
@@ -48,19 +50,40 @@ Describe 'Get-RaUninstallCommand' {
         Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
     }
     It 'uses an unsigned conventionally named uninstaller inside the entry''s own Program Files folder' {
-        $e = [pscustomobject]@{ KeyName = 'X'; InstallLocation = 'C:\Program Files (x86)\AnyDesk'; UninstallString = '"C:\Program Files (x86)\AnyDesk\unins000.exe"'; QuietUninstallString = '"C:\Program Files (x86)\AnyDesk\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES' }
+        $e = [pscustomobject]@{ KeyName = 'X'; Scope = 'Machine32'; InstallLocation = 'C:\Program Files (x86)\AnyDesk'; UninstallString = '"C:\Program Files (x86)\AnyDesk\unins000.exe"'; QuietUninstallString = '"C:\Program Files (x86)\AnyDesk\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES' }
         $c = Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool
         $c.FilePath | Should -Be 'C:\Program Files (x86)\AnyDesk\unins000.exe'
         $c.Arguments | Should -Be @('/VERYSILENT', '/SUPPRESSMSGBOXES')
         $c.Source | Should -Be 'quiet'
     }
     It 'without an install location accepts only a direct child folder of Program Files' {
-        $ok = [pscustomobject]@{ KeyName = 'X'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\X\unins000.exe" /S' }
-        (Get-RaUninstallCommand -Entry $ok -Tool $script:anydeskTool).FilePath | Should -Be 'C:\Program Files\X\unins000.exe'
-        $deep = [pscustomobject]@{ KeyName = 'X'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\X\bin\unins000.exe" /S' }
+        $ok = [pscustomobject]@{ KeyName = 'X'; Scope = 'Machine'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\AnyDesk\unins000.exe" /S' }
+        (Get-RaUninstallCommand -Entry $ok -Tool $script:anydeskTool).FilePath | Should -Be 'C:\Program Files\AnyDesk\unins000.exe'
+        $deep = [pscustomobject]@{ KeyName = 'X'; Scope = 'Machine'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\AnyDesk\bin\unins000.exe" /S' }
         Get-RaUninstallCommand -Entry $deep -Tool $script:anydeskTool | Should -BeNullOrEmpty
-        $root = [pscustomobject]@{ KeyName = 'X'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\unins000.exe" /S' }
+        $root = [pscustomobject]@{ KeyName = 'X'; Scope = 'Machine'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\unins000.exe" /S' }
         Get-RaUninstallCommand -Entry $root -Tool $script:anydeskTool | Should -BeNullOrEmpty
+    }
+    It 'does not run another vendor''s uninstaller named by a per-user entry' {
+        $e = [pscustomobject]@{ KeyName = 'AnyDesk'; Scope = 'User'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\SomeAV\uninstall.exe" /S' }
+        Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
+    }
+    It 'does not run another vendor''s uninstaller named by a machine entry' {
+        $e = [pscustomobject]@{ KeyName = 'AnyDesk'; Scope = 'Machine'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files\SomeAV\uninstall.exe" /S' }
+        Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
+    }
+    It 'runs the tool''s own uninstall.exe from a machine entry in its Program Files folder' {
+        $e = [pscustomobject]@{ KeyName = 'AnyDesk'; Scope = 'Machine32'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files (x86)\AnyDesk\uninstall.exe" /S' }
+        (Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool).FilePath | Should -Be 'C:\Program Files (x86)\AnyDesk\uninstall.exe'
+    }
+    It 'does not run it when a folder in the chain is a junction' {
+        $script:reparse = $true
+        $e = [pscustomobject]@{ KeyName = 'AnyDesk'; Scope = 'Machine32'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files (x86)\AnyDesk\uninstall.exe" /S' }
+        Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
+    }
+    It 'ignores a relative or odd install location' {
+        $e = [pscustomobject]@{ KeyName = 'AnyDesk'; Scope = 'Machine32'; InstallLocation = '..\..\Users\x'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files (x86)\AnyDesk\uninstall.exe" /S' }
+        (Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool).FilePath | Should -Be 'C:\Program Files (x86)\AnyDesk\uninstall.exe'
     }
     It 'falls back to the catalog switch with the uninstaller from the entry' {
         $c = Get-RaUninstallCommand -Entry $script:entry -Tool $script:anydeskTool
@@ -110,7 +133,16 @@ Describe 'Get-RaUninstallCommand' {
     It 'runs a user-folder uninstaller validly signed by the tool''s signer' {
         $script:facts = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' }
         $e = [pscustomobject]@{ KeyName = 'X'; UninstallString = 'C:\Users\x\AppData\Local\A\u.exe'; QuietUninstallString = 'C:\Users\x\AppData\Local\A\u.exe /S' }
-        (Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool).FilePath | Should -Be 'C:\Users\x\AppData\Local\A\u.exe'
+        $c = Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool
+        $c.FilePath | Should -Be 'C:\Users\x\AppData\Local\A\u.exe'
+        $c.Arguments | Should -Be @('--remove')
+    }
+    It 'gives a per-user signed program only the catalog arguments, never its own' {
+        $script:facts = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' }
+        $e = [pscustomobject]@{ KeyName = 'X'; Scope = 'User'; UninstallString = 'x'; QuietUninstallString = '"C:\Users\x\AppData\Local\A\AnyDesk.exe" --set-password x' }
+        $c = Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool
+        $c.Arguments | Should -Be @('--remove')
+        Get-RaUninstallCommand -Entry $e -Tool ([pscustomobject]@{ Signers = @('AnyDesk Software GmbH'); SilentArgs = ''; Exes = @() }) | Should -BeNullOrEmpty
     }
     It 'keeps quoted arguments together' {
         @(ConvertTo-RaArgumentList '"a b" c') | Should -Be @('a b', 'c')
@@ -239,6 +271,7 @@ Describe 'Invoke-RemoteToolRemoval and Test-RemoteToolsRemoved' {
         $script:confirm = { param($m) $script:asked.Add($m); $script:answer }
         Mock Get-RemoteAccessTool -ModuleName RemoteAccess { $list = @(); if ($script:present) { $list += $script:tool }; if ($script:shop) { $list += $script:shop }; $list }
         Mock Test-Path -ModuleName RemoteAccess { $true } -ParameterFilter { $LiteralPath -like 'C:\Program Files*' }
+        Mock Test-RaReparseInChain -ModuleName RemoteAccess { $false }
         Mock Stop-RaToolProcess -ModuleName RemoteAccess { }
         Mock Stop-RaToolService -ModuleName RemoteAccess { $true }
         $script:run = New-Object System.Collections.Generic.List[string]
@@ -392,7 +425,7 @@ Describe 'Invoke-RemoteToolRemoval and Test-RemoteToolsRemoved' {
         $s.tools['anydesk'].text | Should -Match 'no trusted silent uninstaller'
         $r.Removed | Should -Be 1
         $s.tools['anydesk'].outcome | Should -Be 'Removed'
-        $s.tools['anydesk'].text | Should -Match 'Leftover uninstall entry AnyDesk: program files were moved to quarantine'
+        $s.tools['anydesk'].text | Should -Match 'Leftover uninstall entry AnyDesk: the program files are gone; Settings > Apps may still list it.'
         (Test-RemoteToolsRemoved -Catalog $script:cat -SessionDirectory $script:dir).Passed | Should -BeTrue
     }
     It 'does not treat an MSI entry that is still there as a leftover' {

@@ -674,23 +674,41 @@ function Get-RaProgramFilesRoot {
     @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') } | Select-Object -Unique)
 }
 
-# Allowlist (the gate). Returns the normalized path of an uninstaller that may be run, or ''.
-# Never under the Windows folder; runs only when (i) validly signed by the tool's catalog signer, or
-# (ii) a conventionally named uninstaller inside the entry's own folder under Program Files.
+# True when any folder from the root down to the exe's folder is a reparse point (junction/symlink),
+# or cannot be read: such a folder may point somewhere else.
+function Test-RaReparseInChain {
+    param([Parameter(Mandatory)][string]$Root, [AllowEmptyCollection()][string[]]$Folders = @())
+    $cur = $Root
+    foreach ($f in @($Folders)) {
+        $cur = Join-Path $cur $f
+        try {
+            $it = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+            if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+        } catch { return $true }
+    }
+    $false
+}
+
+# Allowlist (the gate). Returns @{ Path; Rule } for an uninstaller that may be run, or $null.
+# Never under the Windows folder; runs only when
+#  (i)  validly signed by the tool's catalog signer (any location), or
+#  (ii) machine-wide entries only: a conventionally named uninstaller inside the entry's own folder under
+#       Program Files, in a folder named like the tool, with no junction/symlink on the way.
 function Resolve-RaUninstallerExe {
-    param([AllowEmptyString()][AllowNull()][string]$Exe, $Tool = $null, [AllowEmptyString()][AllowNull()][string]$InstallLocation = '')
-    if (-not $Exe -or $Exe -notmatch '^[A-Za-z]:\\' -or $Exe -notmatch '(?i)\.exe$') { return '' }
+    param([AllowEmptyString()][AllowNull()][string]$Exe, $Tool = $null, [AllowEmptyString()][AllowNull()][string]$InstallLocation = '', [bool]$Machine = $false)
+    if (-not $Exe -or $Exe -notmatch '^[A-Za-z]:\\' -or $Exe -notmatch '(?i)\.exe$') { return $null }
     $full = ''
-    try { $full = [IO.Path]::GetFullPath($Exe) } catch { return '' }
-    if ($script:RaBlockedUninstallers -contains ([IO.Path]::GetFileNameWithoutExtension($full)).ToLowerInvariant()) { return '' }
+    try { $full = [IO.Path]::GetFullPath($Exe) } catch { return $null }
+    if ($script:RaBlockedUninstallers -contains ([IO.Path]::GetFileNameWithoutExtension($full)).ToLowerInvariant()) { return $null }
     $sysRoot = ([string]$env:SystemRoot).TrimEnd('\')
-    if ($sysRoot -and (Test-RaUnder $full @($sysRoot))) { return '' }
-    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return '' }
+    if ($sysRoot -and (Test-RaUnder $full @($sysRoot))) { return $null }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $null }
     $signers = @(@(Get-RaProp $Tool 'Signers') | Where-Object { $_ })
     if ($signers.Count -gt 0) {
         $f = Get-RaFileFacts -Path $full
-        if ([string](Get-RaProp $f 'SignatureStatus') -eq 'Valid' -and (Test-RaLike ([string](Get-RaProp $f 'Signer')) $signers)) { return $full }
+        if ([string](Get-RaProp $f 'SignatureStatus') -eq 'Valid' -and (Test-RaLike ([string](Get-RaProp $f 'Signer')) $signers)) { return [pscustomobject]@{ Path = $full; Rule = 'signed' } }
     }
+    if (-not $Machine) { return $null }
     $pf = @(Get-RaProgramFilesRoot)
     $leaf = Split-Path -Leaf $full
     $nameOk = ($leaf -like 'unins*.exe') -or ($leaf -like 'uninst*.exe') -or ($leaf -like '*uninstall*.exe')
@@ -698,29 +716,47 @@ function Resolve-RaUninstallerExe {
         $exes = @(@(Get-RaProp $Tool 'Exes') | Where-Object { $_ })
         if ($exes.Count -gt 0 -and (Test-RaLike $leaf $exes)) { $nameOk = $true }
     }
-    if (-not $nameOk) { return '' }
+    if (-not $nameOk) { return $null }
     $dir = Split-Path -Parent $full
-    $placeOk = $false
-    if ($InstallLocation -and $InstallLocation.Trim()) {
-        $loc = ''
-        try { $loc = [IO.Path]::GetFullPath($InstallLocation.Trim().Trim('"')).TrimEnd('\') } catch { return '' }
-        $placeOk = (Test-RaUnder $loc $pf) -and (Test-RaUnder $full @($loc))
-    } else {
-        $parent = (Split-Path -Parent $dir)
-        foreach ($r in $pf) { if ($parent -and $parent.TrimEnd('\') -ieq $r) { $placeOk = $true } }
+    $root = ''
+    foreach ($r in $pf) { if (Test-RaUnder $full @($r)) { $root = $r; break } }
+    if (-not $root) { return $null }
+    $loc = ''
+    if ($InstallLocation -and $InstallLocation.Trim().Trim('"') -match '^[A-Za-z]:\\') {
+        try { $loc = [IO.Path]::GetFullPath($InstallLocation.Trim().Trim('"')).TrimEnd('\') } catch { return $null }
     }
-    if ($placeOk) { return $full }
-    ''
+    if ($loc) {
+        if (-not ((Test-RaUnder $loc $pf) -and (Test-RaUnder $full @($loc)))) { return $null }
+    } else {
+        $parent = Split-Path -Parent $dir
+        if (-not ($parent -and $parent.TrimEnd('\') -ieq $root)) { return $null }
+    }
+    $folders = @(($dir.Substring($root.Length).Trim('\') -split '\\') | Where-Object { $_ })
+    $names = @(@(@(Get-RaProp $Tool 'DisplayNames') + @(Get-RaProp $Tool 'Products')) | Where-Object { $_ })
+    $named = $false
+    foreach ($fo in $folders) { if ($names.Count -gt 0 -and (Test-RaLike $fo $names)) { $named = $true } }
+    if (-not $named) { return $null }
+    if (Test-RaReparseInChain -Root $root -Folders $folders) { return $null }
+    [pscustomobject]@{ Path = $full; Rule = 'location' }
+}
+
+function Test-RaUninstallerName {
+    param([string]$Path)
+    $leaf = Split-Path -Leaf $Path
+    ($leaf -like 'unins*.exe') -or ($leaf -like 'uninst*.exe') -or ($leaf -like '*uninstall*.exe')
 }
 
 # Ruling 6 (allowlist): MSI product code equal to the entry key AND resolving to a product of this tool,
 # then the entry's quiet string, then the catalog switch; the program must pass Resolve-RaUninstallerExe.
+# A per-user entry (which a standard user can write) never supplies its own arguments.
 function Get-RaUninstallCommand {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Entry, $Tool = $null)
     $quiet = [string](Get-RaProp $Entry 'QuietUninstallString')
     $plain = [string](Get-RaProp $Entry 'UninstallString')
     $loc = [string](Get-RaProp $Entry 'InstallLocation')
+    $machine = ([string](Get-RaProp $Entry 'Scope')) -in @('Machine', 'Machine32')
+    $silent = [string](Get-RaProp $Tool 'SilentArgs')
     $key = [string](Get-RaProp $Entry 'KeyName')
     if (-not $key) {
         $kp = [string](Get-RaProp $Entry 'Path')
@@ -740,14 +776,19 @@ function Get-RaUninstallCommand {
     }
     if ($quiet.Trim()) {
         $s = Split-RaCommandLine -CommandLine $quiet
-        $exe = Resolve-RaUninstallerExe -Exe $s.Exe -Tool $Tool -InstallLocation $loc
-        if ($exe) { return [pscustomobject]@{ FilePath = $exe; Arguments = @(ConvertTo-RaArgumentList $s.Rest); Source = 'quiet' } }
+        $r = Resolve-RaUninstallerExe -Exe $s.Exe -Tool $Tool -InstallLocation $loc -Machine $machine
+        if ($r) {
+            if (-not $machine) {
+                if ($silent.Trim()) { return [pscustomobject]@{ FilePath = $r.Path; Arguments = @(ConvertTo-RaArgumentList $silent); Source = 'catalog' } }
+            } elseif ($r.Rule -eq 'location' -or (Test-RaUninstallerName $r.Path) -or $silent.Trim()) {
+                return [pscustomobject]@{ FilePath = $r.Path; Arguments = @(ConvertTo-RaArgumentList $s.Rest); Source = 'quiet' }
+            }
+        }
     }
-    $silent = [string](Get-RaProp $Tool 'SilentArgs')
     if ($plain.Trim() -and $silent.Trim()) {
         $s = Split-RaCommandLine -CommandLine $plain
-        $exe = Resolve-RaUninstallerExe -Exe $s.Exe -Tool $Tool -InstallLocation $loc
-        if ($exe) { return [pscustomobject]@{ FilePath = $exe; Arguments = @(ConvertTo-RaArgumentList $silent); Source = 'catalog' } }
+        $r = Resolve-RaUninstallerExe -Exe $s.Exe -Tool $Tool -InstallLocation $loc -Machine $machine
+        if ($r) { return [pscustomobject]@{ FilePath = $r.Path; Arguments = @(ConvertTo-RaArgumentList $silent); Source = 'catalog' } }
     }
     $null
 }
@@ -836,10 +877,13 @@ function Get-RaFallbackFile {
     $sysRoot = ([string]$env:SystemRoot).TrimEnd('\')
     $patterns = @(@(Get-RaProp $CatTool 'Exes') | Where-Object { $_ })
     $signers = @(@(Get-RaProp $CatTool 'Signers') | Where-Object { $_ })
+    $machine = ([string](Get-RaProp $Entry 'Scope')) -in @('Machine', 'Machine32')
+    $pfRoots = @(Get-RaProgramFilesRoot)
     $looksLikeTool = {
         param($Full)
         $leaf = Split-Path -Leaf $Full
-        if ($patterns.Count -gt 0 -and (Test-RaLike $leaf $patterns)) { return $true }
+        $signerOnly = (-not $machine) -and (Test-RaUnder $Full $pfRoots)
+        if (-not $signerOnly -and $patterns.Count -gt 0 -and (Test-RaLike $leaf $patterns)) { return $true }
         if ($signers.Count -gt 0) {
             $f = Get-RaFileFacts -Path $Full
             if ([string](Get-RaProp $f 'SignatureStatus') -eq 'Valid' -and (Test-RaLike ([string](Get-RaProp $f 'Signer')) $signers)) { return $true }
@@ -857,9 +901,10 @@ function Get-RaFallbackFile {
         if ((Test-Path -LiteralPath $full -PathType Leaf) -and (& $looksLikeTool $full) -and -not $found.Contains($full)) { $found.Add($full) }
     }
     $loc = ([string](Get-RaProp $Entry 'InstallLocation')).Trim().Trim('"')
+    if ($loc -notmatch '^[A-Za-z]:\\') { $loc = '' }
     if ($loc -and (Test-Path -LiteralPath $loc -PathType Container) -and $loc -notmatch '^[A-Za-z]:\\?$' -and -not ($sysRoot -and (Test-RaUnder ($loc.TrimEnd('\') + '\x') @($sysRoot)))) {
         foreach ($f in @(Get-ChildItem -LiteralPath $loc -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 50)) {
-            if ($patterns.Count -gt 0 -and (Test-RaLike ([string]$f.Name) $patterns) -and -not $found.Contains($f.FullName)) { $found.Add($f.FullName) }
+            if ((& $looksLikeTool $f.FullName) -and -not $found.Contains($f.FullName)) { $found.Add($f.FullName) }
         }
     }
     $found.ToArray()
@@ -910,6 +955,7 @@ function Test-RaLeftoverEntry {
     if ($cands.Count -eq 0) { return $false }
     foreach ($x in $cands) { if (Test-Path -LiteralPath $x -PathType Leaf) { return $false } }
     $loc = ([string](Get-RaProp $Hit 'InstallLocation')).Trim().Trim('"')
+    if ($loc -notmatch '^[A-Za-z]:\\') { $loc = '' }
     $patterns = @(@(Get-RaProp $CatTool 'Exes') | Where-Object { $_ })
     if ($loc -and $patterns.Count -gt 0 -and (Test-Path -LiteralPath $loc -PathType Container)) {
         foreach ($f in @(Get-ChildItem -LiteralPath $loc -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 50)) {
@@ -991,7 +1037,7 @@ function Remove-RemoteTool {
         $active = @($status.Active)
         foreach ($lh in @($status.Leftover)) {
             $kn = (([string](Get-RaProp $lh 'Path')).TrimEnd('\') -split '\\') | Select-Object -Last 1
-            $notes.Add("Leftover uninstall entry ${kn}: program files were moved to quarantine; Settings > Apps may still list it.")
+            $notes.Add("Leftover uninstall entry ${kn}: the program files are gone; Settings > Apps may still list it.")
         }
         foreach ($l in @($still[0].Hits | Where-Object { @('Task', 'Startup') -contains [string]$_.Kind })) { $notes.Add("Leftover $(([string]$l.Source).ToLower()): $($l.Path).") }
     }
