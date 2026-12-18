@@ -290,13 +290,14 @@ Describe 'Scam sign rules' {
         }
         It 'finds a scam page whose markup sits between the words and the number, and many early Windows words' {
             $page = '<html><head><style>.a{color:red}</style></head><body><h1 class="title">Windows Defender Security Center</h1><div class="box" id="x1"><p class="cta-line">Call now: <a href="tel:18885550199">1-888-555-0199</a></p></div></body></html>'
-            $many = '<p>' + (('Windows ') * 40) + '</p>' + ('<div class="filler-block-of-markup-to-pad-the-distance">lorem ipsum dolor sit amet</div>' * 6) + '<p>Your PC is infected. Call 1-888-555-0123</p>'
+            $many = '<p>' + (('Windows ') * 40) + '</p>' + ('<div class="filler-block-of-markup-to-pad-the-distance">lorem ipsum dolor sit amet</div>' * 6) + '<p>Your PC is infected. Microsoft Support: call 1-888-555-0123</p>'
             Mock Get-ScamSupportFileData -ModuleName ScamSigns { @(
                 [pscustomobject]@{ Path = 'C:\a\scam.html'; Name = 'scam.html'; Text = $script:page },
                 [pscustomobject]@{ Path = 'C:\a\many.html'; Name = 'many.html'; Text = $script:many },
-                [pscustomobject]@{ Path = 'C:\a\tel.html'; Name = 'tel.html'; Text = '<h1>Security alert</h1><a href="tel:+18885550199">Tap here</a>' }) }
+                [pscustomobject]@{ Path = 'C:\a\tel.html'; Name = 'tel.html'; Text = '<h1>Windows security alert</h1><a href="tel:+1-888-555-0199">Tap here</a>' },
+                [pscustomobject]@{ Path = 'C:\a\tel2.html'; Name = 'tel2.html'; Text = '<p>Microsoft help <a href="tel:8885550199">x</a></p>' }) }
             $script:page = $page; $script:many = $many
-            @(Get-ScamSupportFile | ForEach-Object { $_.Target }) | Should -Be @('C:\a\scam.html', 'C:\a\many.html', 'C:\a\tel.html')
+            @(Get-ScamSupportFile | ForEach-Object { $_.Target }) | Should -Be @('C:\a\scam.html', 'C:\a\many.html', 'C:\a\tel.html', 'C:\a\tel2.html')
         }
         It 'treats a proxy policy key without proxy values as unmanaged, and one with a proxy value as managed' {
             Mock Get-LoadedUserSid -ModuleName ScamSigns { 'S-1-5-21-9-9-9-1001' }
@@ -323,6 +324,20 @@ Describe 'Scam sign rules' {
             Test-ScamLocalAdsiPath -Path 'WinNT://CORP/MYPC/helpdesk' -ComputerName 'MYPC' | Should -BeTrue
             Test-ScamLocalAdsiPath -Path 'WinNT://CORP/bob' -ComputerName 'MYPC' | Should -BeFalse
         }
+        It 'does not match weak words alone, and matches a strong word at the edge of the window' {
+            Mock Get-ScamSupportFileData -ModuleName ScamSigns { @(
+                [pscustomobject]@{ Path = 'C:\a\readme.txt'; Name = 'readme.txt'; Text = 'Security notes: keep your password safe. Contact 800-555-1234' },
+                [pscustomobject]@{ Path = 'C:\a\dentist.txt'; Name = 'dentist.txt'; Text = 'Office 212-555-0188. Parking is blocked on Tuesdays.' },
+                [pscustomobject]@{ Path = 'C:\a\bank.txt'; Name = 'bank.txt'; Text = 'Your account was locked. Call your bank at 1-800-935-9935' },
+                [pscustomobject]@{ Path = 'C:\a\edge.txt'; Name = 'edge.txt'; Text = ('support' + ('x' * 96) + ' 1-888-555-0199') },
+                [pscustomobject]@{ Path = 'C:\a\over.txt'; Name = 'over.txt'; Text = ('support' + ('x' * 104) + ' 1-888-555-0199') }) }
+            $s = @(Get-ScamSupportFile)
+            @($s | ForEach-Object { $_.Target }) | Should -Be @('C:\a\edge.txt')
+        }
+        It 'says which strong word was near which number' {
+            Mock Get-ScamSupportFileData -ModuleName ScamSigns { @([pscustomobject]@{ Path = 'C:\a\n.txt'; Name = 'n.txt'; Text = 'Windows Defender Security Center. Call now: 1-888-555-0199' }) }
+            (@(Get-ScamSupportFile))[0].Evidence | Should -Match "mentions 'Windows' near the phone number 1-888-555-0199"
+        }
         It 'removes duplicate signs by key' {
             Mock Get-ScamProxyData -ModuleName ScamSigns { @(
                 [pscustomobject]@{ Sid = 'S-1-5-21-9-9-9-1001'; KeyPath = 'k'; ProxyEnable = 1; ProxyServer = 'a:1'; AutoConfigURL = '' },
@@ -346,6 +361,13 @@ Describe 'Test-ScamPhone' {
         @{ Text = 'id=+1000000000'; Expected = $false }
         @{ Text = 'max 2147483647'; Expected = $false }
         @{ Text = '8005551234'; Expected = $false }
+        @{ Text = 'v +1.5.10'; Expected = $false }
+        @{ Text = 'build +2.10.100'; Expected = $false }
+        @{ Text = 'score +1 2 34'; Expected = $false }
+        @{ Text = '+3 100 200'; Expected = $false }
+        @{ Text = 'offset +05 30 00'; Expected = $false }
+        @{ Text = 'Berlin +49 30 123456'; Expected = $true }
+        @{ Text = 'Paris +33 1 23 45 67 89'; Expected = $true }
         @{ Text = 'call +44 7911 123456'; Expected = $true }
         @{ Text = '+91 98765 43210'; Expected = $true }
     ) {

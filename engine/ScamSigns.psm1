@@ -2,10 +2,13 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1')
 Import-Module (Join-Path $PSScriptRoot 'RemoteAccess.psm1')
 
-# Ruling 35 (tightened): a phone number needs phone-like grouping. North American: (800) 555-1234, 800-555-1234, 1-800-555-1234, +1 800 555 1234.
-# International: starts with + and has separators between groups. Bare digit runs (2147483647, =+1000000000) and version numbers do not match.
-$script:PhonePattern = '(?<![\w.])(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]?\d{4}(?![\w])|(?<![\w+])\+\d{1,3}[\s.\-]\(?\d{1,5}\)?[\s.\-]\d{2,6}(?:[\s.\-]\d{2,6}){0,3}(?!\d)'
-$script:SupportWordPattern = '(?i)support|help\s*desk|microsoft|windows'
+# Ruling 35 (tightened). North American numbers need phone-like grouping: (800) 555-1234, 800-555-1234, 1-800-555-1234, +1 800 555 1234.
+# International numbers start with + and have separators; a match needs at least 10 digits in total (country code included) and at least
+# 2 groups after the country code (checked in Get-ScamPhoneMatch). Bare digit runs (2147483647, =+1000000000) and versions (10.0.19045.1234) never match.
+$script:PhonePattern = '(?<![\w.])(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]?\d{4}(?![\w])'
+$script:IntlPhonePattern = '(?<![\w+])\+(\d{1,3})[\s.\-]\(?\d{1,5}\)?(?:[\s.\-]\d{2,6}){1,4}(?!\d)'
+# Strong words tie a phone number to fake support; weak words (security, virus, blocked, infected, locked, error, alert, warning) never match alone.
+$script:StrongWordPattern = '(?i)tech(?:nical)?\s*support|help\s*desk|helpdesk|geek\s*squad|call\s+now|call\s+immediately|toll[\s\-]?free|support|microsoft|windows|defender|apple|norton|mcafee'
 
 # Customer text once an action is done (spec E: plain words).
 $script:DoneText = @{
@@ -21,7 +24,21 @@ $script:DoneText = @{
 function Test-ScamPhone {
     param([AllowEmptyString()][AllowNull()][string]$Text)
     if (-not $Text) { return $false }
-    [bool]($Text -match $script:PhonePattern)
+    @(Get-ScamPhoneMatch -Text $Text).Count -gt 0
+}
+
+# Phone-number matches of a text (North American and international), in text order.
+function Get-ScamPhoneMatch {
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    if (-not $Text) { return }
+    $all = New-Object System.Collections.Generic.List[object]
+    foreach ($m in [regex]::Matches($Text, $script:PhonePattern)) { $all.Add($m) }
+    foreach ($m in [regex]::Matches($Text, $script:IntlPhonePattern)) {
+        $digits = ($m.Value -replace '\D', '').Length
+        $groups = @($m.Value.Substring(1) -split '[\s.\-]+' | Where-Object { $_ }).Count - 1
+        if ($digits -ge 10 -and $groups -ge 2) { $all.Add($m) }
+    }
+    $all | Sort-Object { $_.Index }
 }
 
 function New-ScamSign {
@@ -421,16 +438,15 @@ function Get-ScamLegalNotice {
     }
 }
 
-# Text of a support file ready to judge. Web pages: script and style blocks are removed, tags become spaces (a tel: link with an
-# 11-digit number starting with 1 keeps its number), entities are decoded and whitespace is collapsed, so markup never counts as distance.
+# Text of a support file ready to judge. Web pages: script and style blocks are removed, tags become spaces (a tel: link keeps its number as 1-xxx-xxx-xxxx), entities are decoded and whitespace is collapsed, so markup never counts as distance.
 function ConvertTo-ScamFileText {
     param([string]$Name, [string]$Text)
     if ($Name -match '(?i)\.html?$') {
         $Text = [regex]::Replace($Text, '(?is)<(script|style)\b.*?</\1\s*>', ' ')
         $Text = [regex]::Replace($Text, '(?s)<[^>]*>', {
             param($m)
-            $t = [regex]::Match($m.Value, '(?i)href\s*=\s*["'']?tel:\+?(1\d{10})(?!\d)')
-            if ($t.Success) { $d = $t.Groups[1].Value; return " $($d[0])-$($d.Substring(1, 3))-$($d.Substring(4, 3))-$($d.Substring(7, 4)) " }
+            $t = [regex]::Match($m.Value, '(?i)href\s*=\s*["'']?tel:\+?1?[\-. ]?(\d{3})[\-. ]?(\d{3})[\-. ]?(\d{4})(?!\d)')
+            if ($t.Success) { return " 1-$($t.Groups[1].Value)-$($t.Groups[2].Value)-$($t.Groups[3].Value) " }
             ' '
         })
         $Text = [System.Net.WebUtility]::HtmlDecode($Text)
@@ -438,29 +454,34 @@ function ConvertTo-ScamFileText {
     ([regex]::Replace($Text, '[\s\x00]+', ' ')).Trim()
 }
 
-# A support word near a phone number (within 100 characters either side). Returns the snippet (at most 120 characters), or ''.
+# A STRONG support word within 100 characters either side of a phone number, or in the file name. Returns { Keyword; Phone; Snippet } or $null.
 function Find-ScamSupportSnippet {
-    param([AllowEmptyString()][string]$Text, [int]$MaxGap = 100)
-    if (-not $Text) { return '' }
-    $kwPattern = '(?i)support|help\s*desk|microsoft|windows|defender|security|virus|blocked|infected|locked'
-    foreach ($p in @([regex]::Matches($Text, $script:PhonePattern) | Select-Object -First 200)) {
-        $ws = [math]::Max(0, $p.Index - $MaxGap)
-        $we = [math]::Min($Text.Length, $p.Index + $p.Length + $MaxGap)
+    param([AllowEmptyString()][string]$Text, [string]$Name = '', [int]$MaxGap = 100)
+    if (-not $Text) { return $null }
+    $reach = 20   # longer than the longest strong word, so a word at the window edge is seen whole
+    $nameWord = [regex]::Match($Name, $script:StrongWordPattern)
+    foreach ($p in @(Get-ScamPhoneMatch -Text $Text | Select-Object -First 200)) {
+        if ($nameWord.Success) {
+            $snip = $Text.Substring([math]::Max(0, $p.Index - 50), [math]::Min($Text.Length - [math]::Max(0, $p.Index - 50), 120)).Trim()
+            return [pscustomobject]@{ Keyword = $nameWord.Value; Phone = $p.Value; Snippet = "$Name $snip" }
+        }
+        $ws = [math]::Max(0, $p.Index - $MaxGap - $reach)
+        $we = [math]::Min($Text.Length, $p.Index + $p.Length + $MaxGap + $reach)
         $best = $null
-        foreach ($k in [regex]::Matches($Text.Substring($ws, $we - $ws), $kwPattern)) {
+        foreach ($k in [regex]::Matches($Text.Substring($ws, $we - $ws), $script:StrongWordPattern)) {
             $ki = $ws + $k.Index
             if ($ki -ge ($p.Index + $p.Length)) { $g = $ki - ($p.Index + $p.Length) }
             elseif (($ki + $k.Length) -le $p.Index) { $g = $p.Index - ($ki + $k.Length) }
             else { $g = 0 }
-            if ($g -le $MaxGap -and ($null -eq $best -or $ki -lt $best.Index)) { $best = @{ Index = $ki; Length = $k.Length } }
+            if ($g -le $MaxGap -and ($null -eq $best -or $ki -lt $best.Index)) { $best = @{ Index = $ki; Length = $k.Length; Value = $k.Value } }
         }
         if ($null -eq $best) { continue }
         $start = [math]::Min($best.Index, $p.Index)
         $end = [math]::Max($best.Index + $best.Length, $p.Index + $p.Length)
         if (($end - $start) -gt 120) { $start = $end - 120 }
-        return $Text.Substring($start, $end - $start).Trim()
+        return [pscustomobject]@{ Keyword = $best.Value; Phone = $p.Value; Snippet = $Text.Substring($start, $end - $start).Trim() }
     }
-    ''
+    $null
 }
 
 function Get-ScamSupportFile {
@@ -468,9 +489,9 @@ function Get-ScamSupportFile {
     param()
     foreach ($f in @(Get-ScamSupportFileData)) {
         if (-not $f) { continue }
-        $snippet = Find-ScamSupportSnippet ("$($f.Name) " + (ConvertTo-ScamFileText -Name ([string]$f.Name) -Text ([string]$f.Text)))
-        if (-not $snippet) { continue }
-        New-ScamSign -Rule 'support-file' -Category 'FakeSupport' -Severity 'Warn' -Title "Possible fake support file '$($f.Name)'" -Evidence "$($f.Path) mentions support, Microsoft or Windows next to a phone number: '$snippet'" -Action 'QuarantineFile' -Target ([string]$f.Path)
+        $hit = Find-ScamSupportSnippet -Text (ConvertTo-ScamFileText -Name ([string]$f.Name) -Text ([string]$f.Text)) -Name ([string]$f.Name)
+        if (-not $hit) { continue }
+        New-ScamSign -Rule 'support-file' -Category 'FakeSupport' -Severity 'Warn' -Title "Possible fake support file '$($f.Name)'" -Evidence "$($f.Path) mentions '$($hit.Keyword)' near the phone number $($hit.Phone): '$($hit.Snippet)'" -Action 'QuarantineFile' -Target ([string]$f.Path)
     }
 }
 
