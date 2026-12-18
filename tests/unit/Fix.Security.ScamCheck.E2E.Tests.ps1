@@ -57,13 +57,16 @@ Describe 'Security.ScamCheck under Invoke-Fix' {
         $script:asked.Count | Should -Be 0
         Should -Invoke New-ItemProperty -ModuleName ScamSigns -Times 0
     }
-    It 'completes with report-only findings and asks nothing' {
+    It 'does not apply with report-only findings, asks nothing, and names only the rule' {
         $script:rdpOn = $false
         $script:extra = @([pscustomobject]@{ Key = 'bitlocker-recent|bitlocker'; Rule = 'bitlocker-recent'; Category = 'LockOut'; Severity = 'Warn'; Title = 'Drive encryption was turned on recently'; Evidence = 'x'; Action = ''; Target = 'bitlocker'; ReportText = 'Drive encryption (BitLocker) was turned on recently.'; DoneText = '' })
         $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
-        $r.Status | Should -Be 'Fixed'
-        $r.Message | Should -Match 'To review: Drive encryption was turned on recently'
+        $r.Status | Should -Be 'NotNeeded'
+        $r.Message | Should -Match '1 note\(s\) to review \(bitlocker-recent\)'
+        $r.Message | Should -Not -Match 'Drive encryption'
         $script:asked.Count | Should -Be 0
+        $d = & $script:fix.Detect $script:ctx
+        $d.TechNote | Should -Match 'Drive encryption was turned on recently'
     }
     It 'fails with a customer note when the change does not stick' {
         Mock New-ItemProperty -ModuleName ScamSigns { }
@@ -76,6 +79,6 @@ Describe 'Security.ScamCheck under Invoke-Fix' {
         $script:extra = @([pscustomobject]@{ Key = 'remote-assistance|ra'; Rule = 'remote-assistance'; Category = 'Accounts'; Severity = 'Info'; Title = 'Remote Assistance is turned on'; Evidence = 'x'; Action = 'DisableRemoteAssistance'; Target = 'ra'; ReportText = ''; DoneText = 'Turned off Remote Assistance.' })
         $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
         $r.Status | Should -Be 'NotNeeded'
-        $r.Message | Should -Match 'Remote Assistance is turned on'
+        $r.Message | Should -Match '\(remote-assistance\)'
     }
 }

@@ -298,3 +298,15 @@ Describe 'Get-RaUserProfile' {
         $r[0].Sid | Should -Be 'S-1-12-1-1-2-3-4'
     }
 }
+
+Describe 'Find-RemoteToolMatch and the shop tool''s signature' {
+    It 'calls a validly Kaseya-signed winvnc.exe Kaseya, not UltraVNC' {
+        $f = [pscustomobject]@{ Signer = 'Kaseya Corporation'; SignatureStatus = 'Valid'; Product = 'Kaseya VNC'; OriginalName = 'winvnc.exe' }
+        (Find-RemoteToolMatch -Catalog $script:cat -FileName 'winvnc.exe' -Facts $f).Tool.Id | Should -Be 'kaseya'
+    }
+    It 'still calls an unsigned or invalidly signed winvnc.exe UltraVNC' {
+        $f = [pscustomobject]@{ Signer = 'Kaseya Corporation'; SignatureStatus = 'HashMismatch'; Product = ''; OriginalName = '' }
+        (Find-RemoteToolMatch -Catalog $script:cat -FileName 'winvnc.exe' -Facts $f).Tool.Id | Should -Be 'ultravnc'
+        (Find-RemoteToolMatch -Catalog $script:cat -FileName 'winvnc.exe').Tool.Id | Should -Be 'ultravnc'
+    }
+}

@@ -189,6 +189,15 @@ Describe 'Scam sign rules' {
             $s[0].Category | Should -Be 'RecentInstall'
             $s[0].ReportText | Should -Be ''
         }
+        It 'treats the shop tool''s signer (Kaseya) as a known publisher' {
+            $icon = Join-Path $TestDrive 'kahelper.exe'
+            Set-Content -LiteralPath $icon -Value 'x'
+            Mock Get-RaService -ModuleName ScamSigns { @([pscustomobject]@{ Name = 'ShopHelper'; DisplayName = 'Shop Helper'; State = 'Running'; StartMode = 'Auto'; Path = $icon }) }
+            Mock Get-RaCachedFacts -ModuleName ScamSigns { [pscustomobject]@{ Signer = 'Kaseya Corporation'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' } }
+            @(Get-ScamRecentInstall -Catalog $script:cat).Count | Should -Be 0
+            Mock Get-RaCachedFacts -ModuleName ScamSigns { [pscustomobject]@{ Signer = 'Shady Ltd'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' } }
+            @(Get-ScamRecentInstall -Catalog $script:cat).Count | Should -Be 1
+        }
         It 'uses the program file signature when there is one' {
             $recent = (Get-Date).AddDays(-5).ToString('yyyyMMdd')
             $icon = Join-Path $TestDrive 'tool.exe'
@@ -219,6 +228,12 @@ Describe 'Scam sign rules' {
             $a.Count | Should -Be 1
             $a[0].Sid | Should -Be 'S-1-5-21-9-9-9-1005'
             $a[0].Name | Should -Be 'helpdesk'
+        }
+        It 'finds the Administrators group by its SID in the ADSI fallback and reads each member on its own' {
+            $src = & (Get-Module ScamSigns) { ${function:Get-ScamAdsiAdminMember}.ToString() }
+            $src | Should -Match "SecurityIdentifier\]::new\('S-1-5-32-544'\)\)\.Translate"
+            $src | Should -Not -Match 'WinNT://\./Administrators,group'
+            $src | Should -Match '(?s)foreach \(\$m in .*?\{\s*(#[^\n]*\s*)?try \{'
         }
         It 'throws when both administrator lookups fail, so the scan records a check-error' {
             Mock Get-LocalGroupMember -ModuleName ScamSigns { throw 'first failure' }
@@ -329,10 +344,21 @@ Describe 'Scam sign rules' {
                 [pscustomobject]@{ Path = 'C:\a\readme.txt'; Name = 'readme.txt'; Text = 'Security notes: keep your password safe. Contact 800-555-1234' },
                 [pscustomobject]@{ Path = 'C:\a\dentist.txt'; Name = 'dentist.txt'; Text = 'Office 212-555-0188. Parking is blocked on Tuesdays.' },
                 [pscustomobject]@{ Path = 'C:\a\bank.txt'; Name = 'bank.txt'; Text = 'Your account was locked. Call your bank at 1-800-935-9935' },
-                [pscustomobject]@{ Path = 'C:\a\edge.txt'; Name = 'edge.txt'; Text = ('support' + ('x' * 96) + ' 1-888-555-0199') },
-                [pscustomobject]@{ Path = 'C:\a\over.txt'; Name = 'over.txt'; Text = ('support' + ('x' * 104) + ' 1-888-555-0199') }) }
+                [pscustomobject]@{ Path = 'C:\a\edge.txt'; Name = 'edge.txt'; Text = ('support ' + ('x' * 95) + ' 1-888-555-0199') },
+                [pscustomobject]@{ Path = 'C:\a\over.txt'; Name = 'over.txt'; Text = ('support ' + ('x' * 103) + ' 1-888-555-0199') }) }
             $s = @(Get-ScamSupportFile)
             @($s | ForEach-Object { $_.Target }) | Should -Be @('C:\a\edge.txt')
+        }
+        It 'counts strong words only as whole words' {
+            Find-ScamSupportSnippet -Text 'Supporting documents: call 1-888-555-0199' | Should -BeNullOrEmpty
+            Find-ScamSupportSnippet -Text 'Grandma''s applesauce recipe, call 1-888-555-0199' | Should -BeNullOrEmpty
+            Find-ScamSupportSnippet -Text 'Unsupported? call 1-888-555-0199' | Should -BeNullOrEmpty
+            (Find-ScamSupportSnippet -Text 'Microsoft Support call 1-888-555-0199').Keyword | Should -Be 'Microsoft'
+            (Find-ScamSupportSnippet -Text 'Your PC is blocked. Call support_line 1-888-555-0199').Keyword | Should -Be 'support'
+            Find-ScamSupportSnippet -Text 'Notes 1-888-555-0199' -Name 'Supporting.txt' | Should -BeNullOrEmpty
+            (Find-ScamSupportSnippet -Text 'Notes 1-888-555-0199' -Name 'Microsoft_Help.txt').Keyword | Should -Be 'Microsoft'
+            $page = '<html><body><h1 class="title">Windows Defender Security Center</h1><p>Call now: <a href="tel:18885550199">1-888-555-0199</a></p></body></html>'
+            Find-ScamSupportSnippet -Text (& (Get-Module ScamSigns) { param($t) ConvertTo-ScamFileText -Name 'scam.html' -Text $t } $page) | Should -Not -BeNullOrEmpty
         }
         It 'says which strong word was near which number' {
             Mock Get-ScamSupportFileData -ModuleName ScamSigns { @([pscustomobject]@{ Path = 'C:\a\n.txt'; Name = 'n.txt'; Text = 'Windows Defender Security Center. Call now: 1-888-555-0199' }) }

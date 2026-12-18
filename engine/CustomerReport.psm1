@@ -140,14 +140,34 @@ function Get-RemoteAccessReportSection {
     $remoteTools = Get-PropValue $remote 'tools'
     $tools = New-Object System.Collections.Generic.List[object]
     $recs = New-Object System.Collections.Generic.List[string]
+    # Tools come from the start scan and from the removal round: the round also runs when the start scan
+    # did not (no scan, a resumed session, a scan error). Shop (trusted) tools are never listed.
+    $order = New-Object System.Collections.Generic.List[string]
+    $names = @{}
+    $trusted = @{}
     foreach ($t in @(Get-PropValue $scan 'tools')) {
-        if ($null -eq $t -or [bool](Get-PropValue $t 'trusted')) { continue }
-        $rec = Get-PropValue $remoteTools ([string](Get-PropValue $t 'id'))
+        if ($null -eq $t -or $t -is [string] -or $t -is [ValueType]) { continue }
+        $id = [string](Get-PropValue $t 'id')
+        if (-not $id) { continue }
+        if ([bool](Get-PropValue $t 'trusted')) { $trusted[$id] = $true; continue }
+        if (-not $names.ContainsKey($id)) { $order.Add($id); $names[$id] = [string](Get-PropValue $t 'name') }
+    }
+    if ($remoteTools -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($p in $remoteTools.PSObject.Properties) {
+            if ($trusted.ContainsKey($p.Name) -or $names.ContainsKey($p.Name)) { continue }
+            $order.Add($p.Name); $names[$p.Name] = ''
+        }
+    }
+    foreach ($id in $order) {
+        $rec = Get-PropValue $remoteTools $id
         $decision = [string](Get-PropValue $rec 'decision')
         $outcome = [string](Get-PropValue $rec 'outcome')
-        $name = [string](Get-PropValue $t 'name')
+        $name = [string](Get-PropValue $rec 'name')
+        if (-not $name) { $name = [string]$names[$id] }
+        if (-not $name) { continue }
         $status = 'Not removed'
         if ($decision -eq 'approved' -and $outcome -eq 'Removed') { $status = 'Removed' }
+        elseif ($decision -eq 'approved' -and $outcome -eq 'PendingRestart') { $status = 'Removal finishes after a restart' }
         elseif ($decision -eq 'approved' -and $outcome -eq 'Failed') {
             $status = 'Could not be removed - see recommendations below'
             $recs.Add("$name could not be removed. Further service is recommended.")
@@ -155,18 +175,29 @@ function Get-RemoteAccessReportSection {
         elseif ($decision -eq 'declined') { $status = 'Kept at your request' }
         $tools.Add([pscustomobject]@{ Name = $name; Status = $status })
     }
+    # Fixed customer wording per kind of change: a sign title can hold account, file or host names.
+    $failText = @{
+        DisableAccount = 'An account change could not be completed.'
+        DisableRdp = 'A remote access setting could not be turned off.'
+        DisableRemoteAssistance = 'A remote access setting could not be turned off.'
+        RemoveProxy = 'A network setting could not be restored.'
+        RemoveHostsEntry = 'A redirect in the hosts file could not be removed.'
+        QuarantineFile = 'A suspicious file could not be moved.'
+        RemoveFirewallRule = 'A firewall rule could not be removed.'
+    }
     $done = New-Object System.Collections.Generic.List[string]
     $items = Get-PropValue $check 'items'
-    if ($items) {
+    if ($items -is [System.Management.Automation.PSCustomObject]) {
         foreach ($p in $items.PSObject.Properties) {
             $o = [string](Get-PropValue $p.Value 'outcome')
             $text = [string](Get-PropValue $p.Value 'doneText')
             if ($o -eq 'Done' -and $text -and -not $done.Contains($text)) { $done.Add($text) }
             elseif ($o -eq 'Failed') {
-                $title = [string](Get-PropValue $p.Value 'title')
-                $r = [string](Get-PropValue $p.Value 'reportText')
-                if (-not $r -and $title) { $r = "$title - this could not be changed. Further service is recommended." }
-                if ($r -and -not $recs.Contains($r)) { $recs.Add($r) }
+                $action = [string](Get-PropValue $p.Value 'action')
+                $r = 'A change could not be completed.'
+                if ($failText.ContainsKey($action)) { $r = $failText[$action] }
+                $r = "$r Further service is recommended."
+                if (-not $recs.Contains($r)) { $recs.Add($r) }
             }
         }
     }

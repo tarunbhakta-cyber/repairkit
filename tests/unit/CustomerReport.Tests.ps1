@@ -313,7 +313,51 @@ Describe 'Remote access check section' {
             'rdp|rdp' = @{ rule = 'rdp'; title = 'Remote Desktop is turned on'; action = 'DisableRdp'; decision = 'approved'; outcome = 'Failed'; runOutcome = 'Done'; text = 'still present after the change'; doneText = 'Turned off Remote Desktop.'; reportText = '' } } }
         $sec = Get-Section (New-ScamSession -Check $check)
         @($sec.Done).Count | Should -Be 0
-        $sec.Recommendations | Should -Be @('Remote Desktop is turned on - this could not be changed. Further service is recommended.')
+        $sec.Recommendations | Should -Be @('A remote access setting could not be turned off. Further service is recommended.')
+    }
+    It 'uses fixed wording for each failed change, never the sign title' {
+        $mk = { param($Action, $Title) @{ rule = 'x'; title = $Title; action = $Action; decision = 'approved'; outcome = 'Failed'; runOutcome = 'Failed'; text = 'boom'; doneText = 'done'; reportText = '' } }
+        $check = @{ asked = $true; unattended = $false; items = [ordered]@{
+            'a' = & $mk 'DisableAccount' "Recently added administrator 'Jane Doe'"
+            'b' = & $mk 'RemoveProxy' 'Web proxy is set'
+            'c' = & $mk 'RemoveHostsEntry' 'Hosts file redirects mybank.example.com'
+            'd' = & $mk 'QuarantineFile' "Possible fake support file 'Call Jane.txt'"
+            'e' = & $mk 'RemoveFirewallRule' 'Firewall opening for AnyDesk'
+            'f' = & $mk 'DisableRdp' 'Remote Desktop is turned on' } }
+        $sec = Get-Section (New-ScamSession -Check $check)
+        @($sec.Recommendations) | Should -Be @(
+            'An account change could not be completed. Further service is recommended.',
+            'A network setting could not be restored. Further service is recommended.',
+            'A redirect in the hosts file could not be removed. Further service is recommended.',
+            'A suspicious file could not be moved. Further service is recommended.',
+            'A firewall rule could not be removed. Further service is recommended.',
+            'A remote access setting could not be turned off. Further service is recommended.')
+        (@($sec.Recommendations) -join ' ') | Should -Not -Match 'Jane|example\.com|AnyDesk'
+    }
+    It 'lists a tool removed by the removal round when the start scan did not run (no scan file)' {
+        $remote = @{ asked = $true; unattended = $false; tools = @{
+            anydesk = @{ name = 'AnyDesk'; decision = 'approved'; outcome = 'Removed'; text = '' }
+            teamviewer = @{ name = 'TeamViewer'; decision = 'declined'; outcome = 'Kept'; text = '' } } }
+        $s = New-ScamSession -Remote $remote
+        Remove-Item -LiteralPath (Join-Path $s.Directory 'scam-scan.json')
+        $sec = Get-Section $s
+        @($sec.Tools | ForEach-Object { "$($_.Name)=$($_.Status)" } | Sort-Object) | Should -Be @('AnyDesk=Removed', 'TeamViewer=Kept at your request')
+        $sec.Warning | Should -Be $script:warning
+    }
+    It 'joins scan tools and removal-round tools by id, taking the name and result from the round' {
+        $tv = @{ id = 'teamviewer'; name = 'TeamViewer'; trusted = $false; kinds = @('Portable'); installDate = ''; running = $false; signer = ''; evidence = @() }
+        $remote = @{ asked = $true; unattended = $false; tools = @{
+            anydesk = @{ name = 'AnyDesk'; decision = 'approved'; outcome = 'Removed'; text = '' }
+            rustdesk = @{ name = 'RustDesk'; decision = 'approved'; outcome = 'Failed'; text = 'x' } } }
+        $sec = Get-Section (New-ScamSession -Tools @($script:anyTool, $tv, $script:shopTool) -Remote $remote)
+        @($sec.Tools | ForEach-Object { "$($_.Name)=$($_.Status)" }) | Should -Be @('AnyDesk=Removed', 'TeamViewer=Not removed', 'RustDesk=Could not be removed - see recommendations below')
+    }
+    It 'says a removal finishes after a restart, never Removed, while the restart is pending' {
+        $remote = @{ asked = $true; unattended = $false; tools = @{ anydesk = @{ name = 'AnyDesk'; decision = 'approved'; outcome = 'PendingRestart'; text = 'A restart finishes the removal.' } } }
+        $s = New-ScamSession -Tools @($script:anyTool) -Remote $remote
+        (Get-Section $s).Tools[0].Status | Should -Be 'Removal finishes after a restart'
+        $c = Get-Content -LiteralPath (Write-CustomerReport -Session $s -LaborTable (New-Labor) -Folder (Split-Path $s.Directory)) -Raw
+        $c | Should -Match 'AnyDesk</td><td>Removal finishes after a restart'
     }
     It 'never claims a tool was removed when the file does not say so' {
         $remote = @{ asked = $true; unattended = $false; tools = @{ anydesk = @{ name = 'AnyDesk'; decision = 'approved'; outcome = 'NotRemoved'; text = '' } } }

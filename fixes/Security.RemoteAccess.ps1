@@ -14,7 +14,9 @@
         $note = ''
         if ($shop.Count -gt 0) { $note = " Shop tool left in place: $($shop -join ', ')." }
         if ($flagged.Count -eq 0) { return @{ Applies = $false; Why = "No remote-control program found.$note" } }
-        @{ Applies = $true; Why = "Remote-control program(s) found: $(@($flagged | ForEach-Object { Format-RemoteAccessTool -Tool $_ }) -join ' | ').$note" }
+        # Why reaches the action log: catalog tool names only. TechNote (dates, signers) is shown on screen at selection and never logged.
+        @{ Applies = $true; Why = "Remote-control program(s) found: $(@($flagged | ForEach-Object { [string]$_.Name }) -join ', ').$note"
+            TechNote = "Details: $(@($flagged | ForEach-Object { Format-RemoteAccessTool -Tool $_ }) -join ' | ')." }
     }
     # Spec D: snapshots cover the flagged tools' services (never the shop tool's).
     Snapshot = { param($Ctx)

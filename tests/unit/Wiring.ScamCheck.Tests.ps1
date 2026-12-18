@@ -40,6 +40,12 @@ Describe 'Console wiring for the scam check' {
         $m.Groups[1].Value | Should -Match "bannerColor = 'Red'"
         $m.Groups[1].Value | Should -Match '\$findings \+= \[pscustomobject\]@\{ Key = \$k'
     }
+    It 'shows a fix''s screen-only TechNote in the selection question, never in the log' {
+        $m = [regex]::Match($script:c, '(?s)foreach \(\$id in \$candidates\) \{(.*?)Confirm-Tech')
+        $m.Success | Should -BeTrue
+        $m.Groups[1].Value | Should -Match "ContainsKey\('TechNote'\)"
+        $m.Groups[1].Value | Should -Not -Match 'Write-ActionLog'
+    }
     It 'puts Security fixes first' {
         $script:c | Should -Match "Where-Object \{ \`$_ -like 'Security\.\*' \}"
     }

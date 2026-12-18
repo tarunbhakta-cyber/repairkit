@@ -11,13 +11,21 @@
     Detect = { param($Ctx)
         $signs = @(Get-ScamSign -Catalog (Read-RemoteToolCatalog))
         $warn = @($signs | Where-Object { $_.Severity -eq 'Warn' })
-        if ($warn.Count -eq 0) {
-            $why = 'No signs of a support scam found.'
-            $notes = @($signs | ForEach-Object { [string]$_.Title })
-            if ($notes.Count -gt 0) { $why = "$why Notes: $($notes -join '; ')." }
-            return @{ Applies = $false; Why = $why }
+        # Only a sign with an action can be undone; report-only signs stay on the scan banner and the reports.
+        $act = @($warn | Where-Object { [string]$_.Action })
+        # Why reaches the action log: counts and rule ids only. Titles (account names, file names, hosts names) go in
+        # TechNote, shown on screen at selection and never logged, and in scam-check.md.
+        $rules = { param($List) (@(@($List) | ForEach-Object { [string]$_.Rule } | Select-Object -Unique) -join ', ') }
+        $titles = { param($List) (@(@($List) | Select-Object -First 6 | ForEach-Object { [string]$_.Title }) -join '; ') }
+        if ($act.Count -eq 0) {
+            $why = 'No scam change to undo.'
+            $review = @($signs)
+            if ($review.Count -gt 0) { $why = "$why $($review.Count) note(s) to review ($(& $rules $review))." }
+            $r = @{ Applies = $false; Why = $why }
+            if ($review.Count -gt 0) { $r.TechNote = "Notes: $(& $titles $review)." }
+            return $r
         }
-        @{ Applies = $true; Why = "$($warn.Count) sign(s) to check: $(@($warn | Select-Object -First 6 | ForEach-Object { [string]$_.Title }) -join '; ')." }
+        @{ Applies = $true; Why = "$($act.Count) change(s) to check ($(& $rules $act))."; TechNote = "Changes: $(& $titles $act)." }
     }
     Snapshot = { param($Ctx) @(Get-ScamSnapshotItem) }
     Steps = @(

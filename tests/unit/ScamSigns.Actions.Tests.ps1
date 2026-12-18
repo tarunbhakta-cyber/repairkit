@@ -203,7 +203,8 @@ Describe 'Invoke-ScamSignAction and Test-ScamSignsResolved' {
         $v = Test-ScamSignsResolved -Catalog $script:cat -SessionDirectory $script:dir
         $v.Passed | Should -BeTrue
         $v.Detail | Should -Match 'Undid 1 of 1'
-        $v.Detail | Should -Match 'To review: Title bitlocker-recent'
+        $v.Detail | Should -Match 'To review: 1 \(bitlocker-recent\)'
+        $v.Detail | Should -Not -Match 'Title'
         $v.Report | Should -Be ''
     }
     It 'fails Verify when the action failed even though the sign is gone afterwards' {
@@ -220,7 +221,8 @@ Describe 'Invoke-ScamSignAction and Test-ScamSignsResolved' {
         $script:signs = @((New-Sign 'check-error' '' 'remote-settings' -Severity 'Info'))
         $v = Test-ScamSignsResolved -Catalog $script:cat -SessionDirectory $script:dir
         $v.Passed | Should -BeFalse
-        $v.Detail | Should -Match 'could not be checked'
+        $v.Detail | Should -Match 'Not undone: 1 \(rdp\)'
+        (Read-ScamCheckState -SessionDirectory $script:dir).items['rdp|rdp'].text | Should -Be 'could not be checked afterwards'
         $v.Report | Should -Be 'Some settings left by the scam could not be undone. Further service is recommended.'
     }
     It 'does not stop the round when the state file cannot be saved' {

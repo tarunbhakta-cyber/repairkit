@@ -24,8 +24,12 @@ BeforeAll {
 Describe 'Security.RemoteAccess under Invoke-Fix' {
     BeforeEach {
         $script:dir = New-Dir
-        # A real (empty) file inside TestDrive stands for the uninstaller; Get-RaFileFacts says it is validly signed by the vendor.
-        $adDir = Join-Path $script:dir 'AnyDesk'
+        # A real (empty) file inside a TestDrive folder that stands for Program Files is the uninstaller;
+        # Get-RaFileFacts says it is validly signed by the vendor.
+        $script:savedPf = $env:ProgramFiles
+        $script:pf = New-Dir
+        $env:ProgramFiles = $script:pf
+        $adDir = Join-Path $script:pf 'AnyDesk'
         New-Item -ItemType Directory -Path $adDir | Out-Null
         $adExe = Join-Path $adDir 'AnyDesk.exe'
         Set-Content -LiteralPath $adExe -Value 'x'
@@ -55,6 +59,7 @@ Describe 'Security.RemoteAccess under Invoke-Fix' {
         Mock Get-RaFileFacts -ModuleName RemoteAccess { [pscustomobject]@{ Product = 'AnyDesk'; OriginalName = 'AnyDesk.exe'; Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' } }
         Mock Move-ItemToQuarantine -ModuleName RemoteAccess { throw 'no portable copy in these scenarios' }
     }
+    AfterEach { $env:ProgramFiles = $script:savedPf }
 
     It 'removes an approved tool and ends Fixed; the shop tool is never asked about' {
         $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
@@ -89,7 +94,8 @@ Describe 'Security.RemoteAccess under Invoke-Fix' {
         $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
         $r.Status | Should -Be 'Failed'
         $r.ReportNote | Should -Be 'Remote-control software that could not be removed: AnyDesk. Further service is recommended.'
-        $r.Message | Should -Match 'exit code 1603'
+        $r.Message | Should -Match 'Still present: AnyDesk\.'
+        (Read-RemoteAccessState -SessionDirectory $script:dir).tools['anydesk'].text | Should -Match 'exit code 1603'
         Get-StatusText $r | Should -Be 'Could not be completed - see recommendations below'
     }
     It 'is not needed when only the shop tool is present' {
@@ -111,5 +117,90 @@ Describe 'Security.RemoteAccess under Invoke-Fix' {
         $null = Invoke-Fix -Fix $script:fix -Context $script:ctx
         $script:asked.Count | Should -Be 0
         @($script:asked | Where-Object { $_ -match 'Kaseya' }).Count | Should -Be 0
+    }
+}
+
+Describe 'Security.RemoteAccess mixed outcomes through Invoke-Fix and the customer report' {
+    BeforeEach {
+        $script:dir = New-Dir
+        $script:savedPf = $env:ProgramFiles
+        $script:pf = New-Dir
+        $env:ProgramFiles = $script:pf
+        $dl = New-Dir
+        foreach ($n in 'AnyDesk', 'TeamViewer') { New-Item -ItemType Directory -Path (Join-Path $script:pf $n) | Out-Null }
+        $script:adExe = Join-Path $script:pf 'AnyDesk\AnyDesk.exe'
+        $script:tvExe = Join-Path $script:pf 'TeamViewer\TeamViewer.exe'
+        $script:rdExe = Join-Path $dl 'rustdesk.exe'
+        $script:fake = Join-Path $dl 'AgentMon.exe'
+        foreach ($f in $script:adExe, $script:tvExe, $script:rdExe, $script:fake) { Set-Content -LiteralPath $f -Value 'x' }
+        $script:adPresent = $true; $script:tvPresent = $true
+        $mkEntry = { param($Name, $Exe) [pscustomobject]@{ Kind = 'Installed'; Scope = 'Machine'; Source = 'Uninstall entry'; Path = "HKLM\x\$Name"; KeyName = $Name; DisplayName = $Name
+            UninstallString = ('"{0}" --uninstall' -f $Exe); QuietUninstallString = ''; InstallLocation = '' } }
+        $mkTool = { param($Id, $Name, $Entries, $Portable)
+            $hits = @($Entries) + @(@($Portable) | ForEach-Object { [pscustomobject]@{ Kind = 'Portable'; Source = 'File in a user folder'; Path = $_ } })
+            $kinds = @(); if (@($Entries).Count) { $kinds += 'Installed' }; if (@($Portable).Count) { $kinds += 'Portable' }
+            [pscustomobject]@{ Id = $Id; Name = $Name; Trusted = $false; Kinds = $kinds; InstallDate = ''; Running = $false; Signer = ''
+                Entries = @($Entries); Services = @(); ProcessIds = @(); ProcessInfo = @(); PortableFiles = @($Portable); Evidence = @(); Hits = $hits } }
+        $script:ad = & $mkTool 'anydesk' 'AnyDesk' @(& $mkEntry 'AnyDesk' $script:adExe) @()
+        $script:tv = & $mkTool 'teamviewer' 'TeamViewer' @(& $mkEntry 'TeamViewer' $script:tvExe) @()
+        $script:rd = & $mkTool 'rustdesk' 'RustDesk' @() @($script:rdExe)
+        $script:ka = & $mkTool 'kaseya-lookalike' 'Unknown program named like Kaseya agent' @() @($script:fake)
+        $script:scan = {
+            $l = @()
+            if ($script:adPresent) { $l += $script:ad }
+            if ($script:tvPresent) { $l += $script:tv }
+            if (Test-Path -LiteralPath $script:rdExe) { $l += $script:rd }
+            if (Test-Path -LiteralPath $script:fake) { $l += $script:ka }
+            $l
+        }
+        Mock Get-RemoteAccessTool { & $script:scan }
+        Mock Get-RemoteAccessTool -ModuleName RemoteAccess { & $script:scan }
+        Mock New-Snapshot -ModuleName FixRunner { Join-Path $TestDrive 'manifest.json' }
+        Mock Restore-Snapshot -ModuleName FixRunner { [pscustomobject]@{ Success = $true; Errors = @() } }
+        Mock Get-RaFileFacts -ModuleName RemoteAccess {
+            if ($Path -eq $script:adExe) { return [pscustomobject]@{ Product = 'AnyDesk'; OriginalName = 'AnyDesk.exe'; Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' } }
+            if ($Path -eq $script:tvExe) { return [pscustomobject]@{ Product = 'TeamViewer'; OriginalName = 'TeamViewer.exe'; Signer = 'TeamViewer Germany GmbH'; SignatureStatus = 'Valid' } }
+            [pscustomobject]@{ Product = ''; OriginalName = ''; Signer = ''; SignatureStatus = 'NotSigned' }
+        }
+        $script:ran = New-Object System.Collections.Generic.List[string]
+        Mock Invoke-Tool -ModuleName RemoteAccess {
+            $script:ran.Add([string]$FilePath)
+            if ($FilePath -eq $script:adExe) { $script:adPresent = $false; return [pscustomobject]@{ ExitCode = 0; Output = ''; TimedOut = $false } }
+            if ($FilePath -eq $script:tvExe) { return [pscustomobject]@{ ExitCode = 3010; Output = ''; TimedOut = $false } }
+            throw "unexpected program $FilePath"
+        }
+        Mock Invoke-Tool { throw 'nothing runs outside the module' }
+        Mock Stop-Process -ModuleName RemoteAccess { }
+        Mock Get-Service -ModuleName RemoteAccess { }
+        $script:ctx = @{
+            SessionDirectory = $script:dir; TestInternet = { $true }; Unattended = $false
+            Confirm = { param($m) -not ($m -match 'RustDesk') }
+            ServiceWaitMs = 50; ServicePollMs = 10
+        }
+    }
+    AfterEach { $env:ProgramFiles = $script:savedPf }
+
+    It 'records removed, restart-pending, declined and a look-alike, and the customer report says each exactly' {
+        $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $r.Status | Should -Be 'PendingReboot'
+        @($script:ran) | Should -Be @($script:adExe, $script:tvExe)
+        $st = Read-RemoteAccessState -SessionDirectory $script:dir
+        $st.tools['anydesk'].outcome | Should -Be 'Removed'
+        $st.tools['teamviewer'].outcome | Should -Be 'PendingRestart'
+        $st.tools['rustdesk'].decision | Should -Be 'declined'
+        $st.tools['kaseya-lookalike'].outcome | Should -Be 'Removed'
+        Test-Path -LiteralPath $script:fake | Should -BeFalse
+        Test-Path -LiteralPath $script:rdExe | Should -BeTrue
+        # No scam-scan.json in this session: the report still lists every tool from the removal round.
+        Test-Path -LiteralPath (Join-Path $script:dir 'scam-scan.json') | Should -BeFalse
+        $session = [pscustomobject]@{ Directory = $script:dir; Ticket = ''; Computer = 'PC1'; ComputerModel = ''; ScanType = 'None'; Attention = @(); Results = @($r); CustomerReportPath = $null }
+        $html = Write-CustomerReport -Session $session -LaborTable ([pscustomobject]@{}) -Folder (New-Dir)
+        $c = Get-Content -LiteralPath $html -Raw
+        $want = @{ Removed = 'Removed'; PendingRestart = 'Removal finishes after a restart' }
+        foreach ($id in 'anydesk', 'teamviewer', 'kaseya-lookalike') {
+            $c | Should -Match ([regex]::Escape("$($st.tools[$id].name)</td><td>$($want[$st.tools[$id].outcome])</td>"))
+        }
+        $c | Should -Match ([regex]::Escape('RustDesk</td><td>Kept at your request</td>'))
+        $c | Should -Not -Match 'TeamViewer</td><td>Removed<'
     }
 }

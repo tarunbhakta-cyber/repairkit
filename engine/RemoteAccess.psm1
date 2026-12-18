@@ -116,6 +116,13 @@ function Find-RemoteToolMatch {
     $signer = [string](Get-RaProp $Facts 'Signer')
     $product = [string](Get-RaProp $Facts 'Product')
     $original = [string](Get-RaProp $Facts 'OriginalName')
+    # A valid signature from the trusted (shop) tool's signer decides before any name: a Kaseya-signed
+    # winvnc.exe is part of Kaseya, not UltraVNC.
+    if ($signer -and [string](Get-RaProp $Facts 'SignatureStatus') -eq 'Valid') {
+        foreach ($t in @($Catalog.Tools | Where-Object { $_.Trusted })) {
+            if (Test-RaLike $signer $t.Signers) { return [pscustomobject]@{ Tool = $t; Matched = "signed by '$signer'" } }
+        }
+    }
     foreach ($t in @($Catalog.Tools)) {
         $why = ''
         if (Test-RaLike $DisplayName $t.DisplayNames) { $why = "display name '$DisplayName'" }
@@ -691,7 +698,7 @@ function Test-RaReparseInChain {
 
 # Allowlist (the gate). Returns @{ Path; Rule } for an uninstaller that may be run, or $null.
 # Never under the Windows folder; runs only when
-#  (i)  validly signed by the tool's catalog signer (any location), or
+#  (i)  validly signed by the tool's catalog signer and under Program Files with no junction/symlink on the way, or
 #  (ii) machine-wide entries only: a conventionally named uninstaller inside the entry's own folder under
 #       Program Files, in a folder named like the tool, with no junction/symlink on the way.
 function Resolve-RaUninstallerExe {
@@ -703,13 +710,23 @@ function Resolve-RaUninstallerExe {
     $sysRoot = ([string]$env:SystemRoot).TrimEnd('\')
     if ($sysRoot -and (Test-RaUnder $full @($sysRoot))) { return $null }
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $null }
+    # Both rules need the program under Program Files: a signed exe elsewhere (Downloads, AppData) may sit
+    # next to a planted DLL that it would load elevated.
+    $pf = @(Get-RaProgramFilesRoot)
+    $root = ''
+    foreach ($r in $pf) { if (Test-RaUnder $full @($r)) { $root = $r; break } }
+    if (-not $root) { return $null }
+    $dir = Split-Path -Parent $full
+    $folders = @(($dir.Substring($root.Length).Trim('\') -split '\\') | Where-Object { $_ })
     $signers = @(@(Get-RaProp $Tool 'Signers') | Where-Object { $_ })
     if ($signers.Count -gt 0) {
         $f = Get-RaFileFacts -Path $full
-        if ([string](Get-RaProp $f 'SignatureStatus') -eq 'Valid' -and (Test-RaLike ([string](Get-RaProp $f 'Signer')) $signers)) { return [pscustomobject]@{ Path = $full; Rule = 'signed' } }
+        if ([string](Get-RaProp $f 'SignatureStatus') -eq 'Valid' -and (Test-RaLike ([string](Get-RaProp $f 'Signer')) $signers)) {
+            if (Test-RaReparseInChain -Root $root -Folders $folders) { return $null }
+            return [pscustomobject]@{ Path = $full; Rule = 'signed' }
+        }
     }
     if (-not $Machine) { return $null }
-    $pf = @(Get-RaProgramFilesRoot)
     $leaf = Split-Path -Leaf $full
     $nameOk = ($leaf -like 'unins*.exe') -or ($leaf -like 'uninst*.exe') -or ($leaf -like '*uninstall*.exe')
     if (-not $nameOk) {
@@ -717,10 +734,6 @@ function Resolve-RaUninstallerExe {
         if ($exes.Count -gt 0 -and (Test-RaLike $leaf $exes)) { $nameOk = $true }
     }
     if (-not $nameOk) { return $null }
-    $dir = Split-Path -Parent $full
-    $root = ''
-    foreach ($r in $pf) { if (Test-RaUnder $full @($r)) { $root = $r; break } }
-    if (-not $root) { return $null }
     $loc = ''
     if ($InstallLocation -and $InstallLocation.Trim().Trim('"') -match '^[A-Za-z]:\\') {
         try { $loc = [IO.Path]::GetFullPath($InstallLocation.Trim().Trim('"')).TrimEnd('\') } catch { return $null }
@@ -731,7 +744,6 @@ function Resolve-RaUninstallerExe {
         $parent = Split-Path -Parent $dir
         if (-not ($parent -and $parent.TrimEnd('\') -ieq $root)) { return $null }
     }
-    $folders = @(($dir.Substring($root.Length).Trim('\') -split '\\') | Where-Object { $_ })
     $names = @(@(@(Get-RaProp $Tool 'DisplayNames') + @(Get-RaProp $Tool 'Products')) | Where-Object { $_ })
     $named = $false
     foreach ($fo in $folders) { if ($names.Count -gt 0 -and (Test-RaLike $fo $names)) { $named = $true } }
@@ -763,7 +775,9 @@ function Get-RaUninstallCommand {
         if (-not $kp) { $kp = [string](Get-RaProp $Entry 'KeyPath') }
         $key = ($kp.TrimEnd('\') -split '\\')[-1]
     }
+    # Windows Installer is used for machine-wide entries only: a per-user key can name any product code.
     foreach ($s in @($plain, $quiet)) {
+        if (-not $machine) { break }
         $msi = [regex]::Match($s, '(?i)^\s*"?(?:[^"\s]*\\)?msiexec(?:\.exe)?"?\s+.*?/[xi]\s*"?(\{[0-9A-F-]{36}\})')
         if ($msi.Success -and $key -and ($msi.Groups[1].Value -ieq $key)) {
             $names = @(@(@(Get-RaProp $Tool 'DisplayNames') + @(Get-RaProp $Tool 'Products')) | Where-Object { $_ })
@@ -917,13 +931,40 @@ function Get-RaRemovalPlan {
     $catTool = @($Catalog.Tools | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
     $steps = New-Object System.Collections.Generic.List[object]
     $files = New-Object System.Collections.Generic.List[string]
+    if ($catTool -and [bool]$catTool.Trusted) {
+        # A program named like the shop tool: nothing is ever uninstalled (no program, no Windows Installer),
+        # because any uninstaller found could be the real shop tool's. Only files that are not proven to be
+        # the shop tool are moved; its entries are left for the technician.
+        $cands = New-Object System.Collections.Generic.List[string]
+        foreach ($e in @($Tool.Entries)) {
+            $steps.Add([pscustomobject]@{ Label = [string](Get-RaProp $e 'DisplayName'); Command = $null; Leftover = $true })
+            foreach ($f in @(Get-RaFallbackFile -Entry $e -CatTool $catTool)) { if (-not $cands.Contains($f)) { $cands.Add($f) } }
+        }
+        foreach ($p in @($Tool.PortableFiles)) { if ($p -and -not $cands.Contains([string]$p)) { $cands.Add([string]$p) } }
+        foreach ($f in $cands) { if (-not (Test-RaShopFile -Path $f -CatTool $catTool)) { $files.Add($f) } }
+        return [pscustomobject]@{ Steps = $steps.ToArray(); Files = $files.ToArray(); ShopLookalike = $true }
+    }
     foreach ($e in @($Tool.Entries)) {
         $cmd = Get-RaUninstallCommand -Entry $e -Tool $catTool
         $steps.Add([pscustomobject]@{ Label = [string](Get-RaProp $e 'DisplayName'); Command = $cmd })
         if (-not $cmd) { foreach ($f in @(Get-RaFallbackFile -Entry $e -CatTool $catTool)) { if (-not $files.Contains($f)) { $files.Add($f) } } }
     }
     foreach ($p in @($Tool.PortableFiles)) { if ($p -and -not $files.Contains([string]$p)) { $files.Add([string]$p) } }
-    [pscustomobject]@{ Steps = $steps.ToArray(); Files = $files.ToArray() }
+    [pscustomobject]@{ Steps = $steps.ToArray(); Files = $files.ToArray(); ShopLookalike = $false }
+}
+
+# True when a file may be the real shop tool: under its install folder, or proven by its signature.
+# An unreadable path counts as the shop tool (never moved).
+function Test-RaShopFile {
+    param([AllowEmptyString()][AllowNull()][string]$Path, $CatTool)
+    if (-not $Path) { return $true }
+    $roots = @(Get-RaTrustRoot)
+    if (Test-RaUnderTrustRoot $Path $roots) { return $true }
+    $full = ''
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { return $true }
+    $facts = $null
+    if (Test-Path -LiteralPath $full -PathType Leaf) { $facts = Get-RaFileFacts -Path $full }
+    (Get-RaTrustVerdict -Tool $CatTool -Facts $facts -Path $full -TrustRoots $roots) -eq 'Proven'
 }
 
 function Format-RaRemovalPlan {
@@ -936,6 +977,7 @@ function Format-RaRemovalPlan {
             if ([string](Get-RaProp $s.Command 'Source') -eq 'msi') { $line = "Windows Installer will remove '$($s.Command.ProductName)' ($($s.Command.ProductCode)). $line" }
             $parts += $line
         }
+        elseif ([bool](Get-RaProp $s 'Leftover')) { $parts += "'$($s.Label)' is named like the shop tool: no uninstaller is run and the entry is left for the technician." }
         else { $parts += "'$($s.Label)' has no trusted silent uninstaller." }
     }
     if (@($Plan.Files).Count -gt 0) { $parts += "Files will be moved to quarantine: $(@($Plan.Files) -join '; ')." }
@@ -992,21 +1034,35 @@ function Remove-RemoteTool {
     $notes = New-Object System.Collections.Generic.List[string]
     $reboot = $false
     $plan = Get-RaRemovalPlan -Tool $Tool -Catalog $Catalog
+    $shopLike = [bool](Get-RaProp $plan 'ShopLookalike')
+    $baseId = ([string]$Tool.Id) -replace '-lookalike$', ''
+    $catTool = @($Catalog.Tools | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
     $expected = @{}
     foreach ($pi in @(Get-RaProp $Tool 'ProcessInfo')) {
-        if ($pi) { $expected[[int](Get-RaProp $pi 'Id')] = @{ Path = [string](Get-RaProp $pi 'Path'); Start = [string](Get-RaProp $pi 'Start') } }
+        if (-not $pi) { continue }
+        $pPath = [string](Get-RaProp $pi 'Path')
+        # Named like the shop tool: a process that may be the real shop tool (no path, its folder, its signature) is never stopped.
+        if ($shopLike -and (Test-RaShopFile -Path $pPath -CatTool $catTool)) { continue }
+        $expected[[int](Get-RaProp $pi 'Id')] = @{ Path = $pPath; Start = [string](Get-RaProp $pi 'Start') }
     }
     $skipped = New-Object System.Collections.Generic.List[string]
-    $left = @(Stop-RaToolProcess -ProcessIds @($Tool.ProcessIds) -Expected $expected -Skipped $skipped -WaitMs ([math]::Min($WaitMs, 10000)) -PollMs ([math]::Min($PollMs, 250)))
+    $pids = @($Tool.ProcessIds)
+    if ($shopLike) { $pids = @($pids | Where-Object { $expected.ContainsKey([int]$_) }) }
+    $left = @(Stop-RaToolProcess -ProcessIds $pids -Expected $expected -Skipped $skipped -WaitMs ([math]::Min($WaitMs, 10000)) -PollMs ([math]::Min($PollMs, 250)))
     foreach ($sk in $skipped) { $notes.Add($sk) }
     if ($left.Count -gt 0) { $notes.Add("Still running after stop: process id(s) $($left -join ', ').") }
     foreach ($s in @($Tool.Services)) {
+        if ($shopLike) { $notes.Add("Service '$s' is named like the shop tool and was left for the technician to review."); continue }
         if (-not (Stop-RaToolService -Name $s -WaitMs $WaitMs -PollMs $PollMs)) { $notes.Add("Service '$s' did not stop; it was set to disabled.") }
     }
     $ranCommand = $false
     foreach ($st in @($plan.Steps)) {
         $label = [string]$st.Label
         $cmd = $st.Command
+        if ([bool](Get-RaProp $st 'Leftover')) {
+            $notes.Add("'$label' is named like the shop tool; no uninstaller was run. Review the entry by hand.")
+            continue
+        }
         if (-not $cmd) {
             if (@($plan.Files).Count -eq 0) { $notes.Add("'$label' has no trusted silent uninstaller; remove it in Settings > Apps.") }
             else { $notes.Add("'$label' has no trusted silent uninstaller; its program files are moved to quarantine instead.") }
@@ -1043,7 +1099,8 @@ function Remove-RemoteTool {
     }
     $outcome = 'Removed'
     if ($active.Count -gt 0) {
-        if ($reboot) { $notes.Add('A restart finishes the removal.') }
+        # Still active until the restart: never recorded as removed (Verify after the restart decides).
+        if ($reboot) { $outcome = 'PendingRestart'; $notes.Add('A restart finishes the removal.') }
         else {
             $outcome = 'Failed'
             $notes.Add("Still present: $(@($active | Select-Object -First 3 | ForEach-Object { "$($_.Source) $($_.Path)" }) -join '; ').")
@@ -1123,7 +1180,8 @@ function Test-RemoteToolsRemoved {
     $parts = @()
     if ($approved.Count -eq 0) { $parts += 'No remote-control program was chosen for removal.' }
     else { $parts += "Removed $($approved.Count - $left.Count) of $($approved.Count) chosen program(s)." }
-    if ($left.Count -gt 0) { $parts += "Still present: $(@($left | ForEach-Object { "$(& $nameOf $_) ($($state.tools[$_].text))" }) -join '; ')." }
+    # Detail goes to the action log: catalog tool names and counts only (the notes, with paths, stay in remote-access.json).
+    if ($left.Count -gt 0) { $parts += "Still present: $(@($left | ForEach-Object { & $nameOf $_ }) -join ', ')." }
     if ($kept.Count -gt 0) { $parts += "Kept at the technician's choice: $(@($kept | ForEach-Object { & $nameOf $_ }) -join ', ')." }
     if ($notAsked.Count -gt 0) { $parts += "Not reviewed (unattended run): $(@($notAsked | ForEach-Object { & $nameOf $_ }) -join ', ')." }
     if ($shop.Count -gt 0) { $parts += "Shop tool left in place: $($shop -join ', ')." }

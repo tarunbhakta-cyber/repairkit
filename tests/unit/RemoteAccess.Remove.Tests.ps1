@@ -28,12 +28,17 @@ Describe 'Get-RaUninstallCommand' {
         Mock Test-RaReparseInChain -ModuleName RemoteAccess { $script:reparse }
     }
     It 'turns an MSI uninstall string into a quiet msiexec /x when the code is the entry key and the product is the tool' {
-        $e = [pscustomobject]@{ KeyName = '{11111111-2222-3333-4444-555555555555}'; UninstallString = 'MsiExec.exe /I{11111111-2222-3333-4444-555555555555}'; QuietUninstallString = '' }
+        $e = [pscustomobject]@{ KeyName = '{11111111-2222-3333-4444-555555555555}'; Scope = 'Machine'; UninstallString = 'MsiExec.exe /I{11111111-2222-3333-4444-555555555555}'; QuietUninstallString = '' }
         $c = Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool
         $c.FilePath | Should -Be (Join-Path $env:SystemRoot 'System32\msiexec.exe')
         $c.Arguments | Should -Be @('/x', '{11111111-2222-3333-4444-555555555555}', '/qn', '/norestart')
         $c.Source | Should -Be 'msi'
         $c.ProductName | Should -Be 'AnyDesk'
+    }
+    It 'never uses Windows Installer for a per-user entry, even for the tool''s own product' {
+        $e = [pscustomobject]@{ KeyName = '{11111111-2222-3333-4444-555555555555}'; Scope = 'User'; UninstallString = 'MsiExec.exe /X{11111111-2222-3333-4444-555555555555}'; QuietUninstallString = '' }
+        Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
+        Should -Invoke Get-RaMsiProductName -ModuleName RemoteAccess -Times 0
     }
     It 'gives no msi command when the product code is not the entry key' {
         $e = [pscustomobject]@{ KeyName = '{99999999-2222-3333-4444-555555555555}'; UninstallString = 'MsiExec.exe /I{11111111-2222-3333-4444-555555555555}'; QuietUninstallString = '' }
@@ -130,16 +135,26 @@ Describe 'Get-RaUninstallCommand' {
         $e = [pscustomobject]@{ KeyName = 'X'; UninstallString = 'C:\Users\x\AppData\Local\A\u.exe'; QuietUninstallString = 'C:\Users\x\AppData\Local\A\u.exe /S' }
         Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
     }
-    It 'runs a user-folder uninstaller validly signed by the tool''s signer' {
+    It 'never runs a user-folder uninstaller, even one validly signed by the tool''s signer (a planted DLL could load beside it)' {
         $script:facts = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' }
         $e = [pscustomobject]@{ KeyName = 'X'; UninstallString = 'C:\Users\x\AppData\Local\A\u.exe'; QuietUninstallString = 'C:\Users\x\AppData\Local\A\u.exe /S' }
-        $c = Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool
-        $c.FilePath | Should -Be 'C:\Users\x\AppData\Local\A\u.exe'
-        $c.Arguments | Should -Be @('--remove')
+        Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
+    }
+    It 'never runs a genuine signed AnyDesk.exe from Downloads' {
+        $script:facts = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' }
+        $e = [pscustomobject]@{ KeyName = 'AnyDesk'; Scope = 'Machine'; UninstallString = '"C:\Users\x\Downloads\AnyDesk.exe" --uninstall'; QuietUninstallString = '' }
+        Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
+    }
+    It 'runs a signed uninstaller in Program Files, but not behind a junction' {
+        $script:facts = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' }
+        $e = [pscustomobject]@{ KeyName = 'X'; Scope = 'Machine'; UninstallString = '"C:\Program Files\Vendor\bin\AnyDesk.exe" --uninstall'; QuietUninstallString = '' }
+        (Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool).FilePath | Should -Be 'C:\Program Files\Vendor\bin\AnyDesk.exe'
+        $script:reparse = $true
+        Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool | Should -BeNullOrEmpty
     }
     It 'gives a per-user signed program only the catalog arguments, never its own' {
         $script:facts = [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' }
-        $e = [pscustomobject]@{ KeyName = 'X'; Scope = 'User'; UninstallString = 'x'; QuietUninstallString = '"C:\Users\x\AppData\Local\A\AnyDesk.exe" --set-password x' }
+        $e = [pscustomobject]@{ KeyName = 'X'; Scope = 'User'; UninstallString = 'x'; QuietUninstallString = '"C:\Program Files (x86)\AnyDesk\AnyDesk.exe" --set-password x' }
         $c = Get-RaUninstallCommand -Entry $e -Tool $script:anydeskTool
         $c.Arguments | Should -Be @('--remove')
         Get-RaUninstallCommand -Entry $e -Tool ([pscustomobject]@{ Signers = @('AnyDesk Software GmbH'); SilentArgs = ''; Exes = @() }) | Should -BeNullOrEmpty
@@ -344,7 +359,14 @@ Describe 'Invoke-RemoteToolRemoval and Test-RemoteToolsRemoved' {
         $script:exit = 3010
         $r = Invoke-RemoteToolRemoval -Catalog $script:cat -SessionDirectory $script:dir -Confirm $script:confirm
         $r.NeedsReboot | Should -BeTrue
-        (Read-RemoteAccessState -SessionDirectory $script:dir).tools['anydesk'].text | Should -Match 'A restart finishes the removal'
+        $st = (Read-RemoteAccessState -SessionDirectory $script:dir).tools['anydesk']
+        $st.text | Should -Match 'A restart finishes the removal'
+        $st.outcome | Should -Be 'PendingRestart'
+        $r.Removed | Should -Be 0
+        # Verify after the restart replaces it.
+        $script:present = $false
+        (Test-RemoteToolsRemoved -Catalog $script:cat -SessionDirectory $script:dir).Passed | Should -BeTrue
+        (Read-RemoteAccessState -SessionDirectory $script:dir).tools['anydesk'].outcome | Should -Be 'Removed'
     }
     It 'moves a portable copy to quarantine' {
         $p = Join-Path (New-Dir) 'AnyDesk.exe'
@@ -415,6 +437,21 @@ Describe 'Invoke-RemoteToolRemoval and Test-RemoteToolsRemoved' {
         Test-Path -LiteralPath $exe | Should -BeFalse
         $script:run.Count | Should -Be 0
     }
+    It 'moves a validly signed uninstaller outside Program Files to quarantine instead of running it' {
+        $dir2 = New-Dir
+        $exe = Join-Path $dir2 'AnyDesk.exe'
+        Set-Content -LiteralPath $exe -Value 'x'
+        $e = [pscustomobject]@{ Kind = 'Installed'; Source = 'Uninstall entry'; Path = 'HKEY_LOCAL_MACHINE\X\Uninstall\AnyDesk'; KeyName = 'AnyDesk'; Scope = 'Machine'
+            DisplayName = 'AnyDesk'; UninstallString = ('"{0}" --uninstall' -f $exe); QuietUninstallString = ''; InstallLocation = '' }
+        $script:tool = New-ToolSummary -Entries @($e)
+        Mock Get-RaFileFacts -ModuleName RemoteAccess { [pscustomobject]@{ Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' } }
+        Mock Get-RemoteAccessTool -ModuleName RemoteAccess { if ($script:present) { $script:tool } }
+        $null = Invoke-RemoteToolRemoval -Catalog $script:cat -SessionDirectory $script:dir -Confirm $script:confirm
+        $script:asked[0] | Should -Not -Match 'Will run'
+        $script:run.Count | Should -Be 0
+        Test-Path -LiteralPath $exe | Should -BeFalse
+        @(Get-ChildItem -LiteralPath (Join-Path $script:dir 'quarantine') -Filter '*.quarantine').Count | Should -Be 1
+    }
     It 'treats a leftover uninstall entry after quarantine as removed and Verify passes' {
         $gone = Join-Path (New-Dir) 'AnyDeskUninst-gone.exe'
         $e = [pscustomobject]@{ Kind = 'Installed'; Source = 'Uninstall entry'; Path = 'HKEY_CURRENT_USER\X\Uninstall\AnyDesk'; KeyName = 'AnyDesk'
@@ -438,7 +475,7 @@ Describe 'Invoke-RemoteToolRemoval and Test-RemoteToolsRemoved' {
         (Test-RemoteToolsRemoved -Catalog $script:cat -SessionDirectory $script:dir).Passed | Should -BeFalse
     }
     It 'shows the Windows Installer product in the question' {
-        $e = [pscustomobject]@{ Kind = 'Installed'; Source = 'Uninstall entry'; Path = 'HKEY_LOCAL_MACHINE\X\Uninstall\{11111111-2222-3333-4444-555555555555}'; KeyName = '{11111111-2222-3333-4444-555555555555}'
+        $e = [pscustomobject]@{ Kind = 'Installed'; Source = 'Uninstall entry'; Path = 'HKEY_LOCAL_MACHINE\X\Uninstall\{11111111-2222-3333-4444-555555555555}'; KeyName = '{11111111-2222-3333-4444-555555555555}'; Scope = 'Machine'
             DisplayName = 'AnyDesk'; UninstallString = 'MsiExec.exe /X{11111111-2222-3333-4444-555555555555}'; QuietUninstallString = ''; InstallLocation = '' }
         $script:tool = New-ToolSummary -Entries @($e)
         Mock Get-RaMsiProductName -ModuleName RemoteAccess { 'AnyDesk' }
@@ -448,5 +485,85 @@ Describe 'Invoke-RemoteToolRemoval and Test-RemoteToolsRemoved' {
     }
     It 'Verify fails before the review happened' {
         (Test-RemoteToolsRemoved -Catalog $script:cat -SessionDirectory $script:dir).Passed | Should -BeFalse
+    }
+}
+
+Describe 'Removal of a program named like the shop tool (Kaseya look-alike)' {
+    BeforeEach {
+        $script:savedPf86 = ${env:ProgramFiles(x86)}
+        $script:pf86 = New-Dir
+        ${env:ProgramFiles(x86)} = $script:pf86
+        $script:kdir = Join-Path $script:pf86 'Kaseya\Agent'
+        New-Item -ItemType Directory -Path $script:kdir -Force | Out-Null
+        $script:agent = Join-Path $script:kdir 'AgentMon.exe'
+        Set-Content -LiteralPath $script:agent -Value 'the real shop agent'
+        $script:dl = New-Dir
+        $script:fake = Join-Path $script:dl 'AgentMon.exe'
+        Set-Content -LiteralPath $script:fake -Value 'a look-alike'
+        $script:sess = New-Dir
+        Mock Get-RaFileFacts -ModuleName RemoteAccess {
+            if ($Path -like "$($script:pf86)*") { return [pscustomobject]@{ Signer = 'Kaseya Corporation'; SignatureStatus = 'Valid'; Product = 'Kaseya Agent'; OriginalName = 'AgentMon.exe' } }
+            [pscustomobject]@{ Signer = ''; SignatureStatus = 'NotSigned'; Product = ''; OriginalName = '' }
+        }
+        Mock Get-RaMsiProductName -ModuleName RemoteAccess { 'Kaseya Agent' }
+        Mock Invoke-Tool -ModuleName RemoteAccess { throw 'nothing is ever run for a look-alike' }
+        Mock Stop-RaToolService -ModuleName RemoteAccess { $true }
+        Mock Stop-Process -ModuleName RemoteAccess { }
+        Mock Get-Process -ModuleName RemoteAccess {
+            $p = $script:fake
+            if ($Id -eq 10) { $p = $script:agent }
+            [pscustomobject]@{ Id = $Id; ProcessName = 'AgentMon'; Path = $p; StartTime = [datetime]'2026-12-10T10:00:00Z' }
+        }
+        Mock Get-RemoteAccessTool -ModuleName RemoteAccess { }
+        $script:mkTool = {
+            param([object[]]$Entries = @(), [string[]]$Portable = @(), [int[]]$Pids = @(), [object[]]$Info = @(), [string[]]$Services = @())
+            [pscustomobject]@{ Id = 'kaseya-lookalike'; Name = 'Unknown program named like Kaseya agent'; Trusted = $false; Kinds = @('Installed'); InstallDate = ''; Running = $false; Signer = ''
+                Entries = $Entries; Services = $Services; ProcessIds = $Pids; ProcessInfo = $Info; PortableFiles = $Portable; Evidence = @(); Hits = @($Entries) }
+        }
+        $script:plan = { param($T) & (Get-Module RemoteAccess) { param($x, $c) Get-RaRemovalPlan -Tool $x -Catalog $c } $T $script:cat }
+    }
+    AfterEach { ${env:ProgramFiles(x86)} = $script:savedPf86 }
+
+    It 'never touches the real agent named by a per-user "Kaseya Agent" entry under Program Files (x86)\Kaseya' {
+        $e = [pscustomobject]@{ Kind = 'Installed'; Source = 'Uninstall entry'; Path = 'HKEY_CURRENT_USER\X\Uninstall\Kaseya Agent'; KeyName = 'Kaseya Agent'; Scope = 'User'
+            DisplayName = 'Kaseya Agent'; UninstallString = ('"{0}" /uninstall' -f $script:agent); QuietUninstallString = ('"{0}" /uninstall /s' -f $script:agent); InstallLocation = $script:kdir }
+        $t = & $script:mkTool -Entries @($e)
+        $p = & $script:plan $t
+        @($p.Steps | Where-Object { $_.Command }).Count | Should -Be 0
+        @($p.Files) | Should -Not -Contain $script:agent
+        $r = Remove-RemoteTool -Tool $t -Catalog $script:cat -SessionDirectory $script:sess -WaitMs 50 -PollMs 10
+        Should -Invoke Invoke-Tool -ModuleName RemoteAccess -Times 0
+        Test-Path -LiteralPath $script:agent | Should -BeTrue
+        $r.Text | Should -Match 'named like the shop tool'
+    }
+    It 'never runs msiexec for a per-user key named with a Kaseya product code' {
+        $g = '{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}'
+        $e = [pscustomobject]@{ Kind = 'Installed'; Source = 'Uninstall entry'; Path = "HKEY_CURRENT_USER\X\Uninstall\$g"; KeyName = $g; Scope = 'User'
+            DisplayName = 'Kaseya Agent'; UninstallString = "MsiExec.exe /X$g"; QuietUninstallString = ''; InstallLocation = '' }
+        $t = & $script:mkTool -Entries @($e)
+        $p = & $script:plan $t
+        @($p.Steps | Where-Object { $_.Command }).Count | Should -Be 0
+        $null = Remove-RemoteTool -Tool $t -Catalog $script:cat -SessionDirectory $script:sess -WaitMs 50 -PollMs 10
+        Should -Invoke Invoke-Tool -ModuleName RemoteAccess -Times 0
+        $kaseya = $script:cat.Tools | Where-Object { $_.Id -eq 'kaseya' }
+        Get-RaUninstallCommand -Entry $e -Tool $kaseya | Should -BeNullOrEmpty
+    }
+    It 'quarantines an unsigned look-alike AgentMon.exe in Downloads and stops only its own process' {
+        $info = @(@{ Id = 10; Path = $script:agent; Start = '2026-12-10T10:00:00.0000000Z' }, @{ Id = 11; Path = $script:fake; Start = '2026-12-10T10:00:00.0000000Z' })
+        $t = & $script:mkTool -Portable @($script:fake) -Pids @(10, 11) -Info $info -Services @('Kaseya Agent')
+        $p = & $script:plan $t
+        @($p.Files) | Should -Be @($script:fake)
+        $null = Remove-RemoteTool -Tool $t -Catalog $script:cat -SessionDirectory $script:sess -WaitMs 50 -PollMs 10
+        Test-Path -LiteralPath $script:fake | Should -BeFalse
+        Test-Path -LiteralPath $script:agent | Should -BeTrue
+        @(Get-ChildItem -LiteralPath (Join-Path $script:sess 'quarantine') -Filter '*AgentMon.exe.quarantine').Count | Should -Be 1
+        Should -Invoke Stop-Process -ModuleName RemoteAccess -Times 1 -Exactly -ParameterFilter { $Id -eq 11 }
+        Should -Invoke Stop-Process -ModuleName RemoteAccess -Times 0 -ParameterFilter { $Id -eq 10 }
+        Should -Invoke Stop-RaToolService -ModuleName RemoteAccess -Times 0
+    }
+    It 'never moves a Kaseya-signed file outside the Kaseya folder' {
+        Mock Get-RaFileFacts -ModuleName RemoteAccess { [pscustomobject]@{ Signer = 'Kaseya Corporation'; SignatureStatus = 'Valid'; Product = 'Kaseya Agent'; OriginalName = 'AgentMon.exe' } }
+        $t = & $script:mkTool -Portable @($script:fake)
+        @((& $script:plan $t).Files).Count | Should -Be 0
     }
 }

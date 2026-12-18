@@ -225,6 +225,8 @@ try {
             try {
                 $d = @(& $f.Detect $detectContext) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
                 if ($d -and $d.ContainsKey('Why')) { $why = [string]$d['Why'] }
+                # Screen-only detail (names, paths): shown in the question, never logged.
+                if ($d -and $d.ContainsKey('TechNote') -and $d['TechNote']) { $why = "$why $([string]$d['TechNote'])" }
             } catch { $why = "check failed: $($_.Exception.Message)" }
             if (Confirm-Tech ("Apply '{0}' (risk {1})? {2}" -f $f.Title, $f.Risk, $why)) { $selectedIds += $id }
         }

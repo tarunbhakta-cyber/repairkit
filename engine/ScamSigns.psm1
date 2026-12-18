@@ -8,7 +8,8 @@ Import-Module (Join-Path $PSScriptRoot 'RemoteAccess.psm1')
 $script:PhonePattern = '(?<![\w.])(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]?\d{4}(?![\w])'
 $script:IntlPhonePattern = '(?<![\w+])\+(\d{1,3})[\s.\-]\(?\d{1,5}\)?(?:[\s.\-]\d{2,6}){1,4}(?!\d)'
 # Strong words tie a phone number to fake support; weak words (security, virus, blocked, infected, locked, error, alert, warning) never match alone.
-$script:StrongWordPattern = '(?i)tech(?:nical)?\s*support|help\s*desk|helpdesk|geek\s*squad|call\s+now|call\s+immediately|toll[\s\-]?free|support|microsoft|windows|defender|apple|norton|mcafee'
+# Whole words only: no letter may touch either end, so 'Supporting' and 'applesauce' never count (digits, '_' and '-' still separate words in file names).
+$script:StrongWordPattern = '(?i)(?<![a-z])(?:tech(?:nical)?\s*support|help\s*desk|helpdesk|geek\s*squad|call\s+now|call\s+immediately|toll[\s\-]?free|support|microsoft|windows|defender|apple|norton|mcafee)(?![a-z])'
 
 # Customer text once an action is done (spec E: plain words).
 $script:DoneText = @{
@@ -84,13 +85,22 @@ function Test-ScamLocalAdsiPath {
 function Get-ScamAdsiAdminMember {
     [CmdletBinding()]
     param()
-    $group = [ADSI]'WinNT://./Administrators,group'
+    # The group's name is localized (Administratoren, Administrateurs...): resolve it from its well-known SID.
+    $name = 'Administrators'
+    try {
+        $acct = ([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')).Translate([System.Security.Principal.NTAccount]).Value
+        if ($acct) { $name = ($acct -split '\\')[-1] }
+    } catch { $name = 'Administrators' }
+    $group = [ADSI]"WinNT://./$name,group"
     foreach ($m in @($group.Invoke('Members'))) {
-        $o = [ADSI]$m
-        $sid = (New-Object Security.Principal.SecurityIdentifier(([byte[]]$o.InvokeGet('objectSid')), 0)).Value
-        $path = [string]$o.Path
-        $local = ([string]$o.SchemaClassName -eq 'User') -and (Test-ScamLocalAdsiPath -Path $path -ComputerName ([string]$env:COMPUTERNAME))
-        [pscustomobject]@{ Sid = $sid; Local = [bool]$local }
+        # One unreadable member (orphaned, or a domain account that cannot be resolved) never ends the list.
+        try {
+            $o = [ADSI]$m
+            $sid = (New-Object Security.Principal.SecurityIdentifier(([byte[]]$o.InvokeGet('objectSid')), 0)).Value
+            $path = [string]$o.Path
+            $local = ([string]$o.SchemaClassName -eq 'User') -and (Test-ScamLocalAdsiPath -Path $path -ComputerName ([string]$env:COMPUTERNAME))
+            [pscustomobject]@{ Sid = $sid; Local = [bool]$local }
+        } catch { $null = $_ }
     }
 }
 
@@ -636,6 +646,8 @@ function Get-ScamRecentInstall {
     param([Parameter(Mandatory)]$Catalog, [int]$Days = 30)
     $since = (Get-Date).AddDays(-$Days)
     $good = @($Catalog.KnownGoodSigners)
+    # The shop tool's signer (Kaseya*) is known good here, so its helpers are not 'recent-install'.
+    foreach ($t in @($Catalog.Tools | Where-Object { $_ -and $_.Trusted })) { $good += @($t.Signers) }
     $maker = Get-ScamMakerName
     if ($maker) { $good += "$maker*" }
     # '' when the program looks fine, else the reason it is flagged.
@@ -1130,13 +1142,15 @@ function Test-ScamSignsResolved {
     Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state
     $actionable = @($keys | Where-Object { $state.items[$_].action })
     $left = @($actionable | Where-Object { @('declined', 'not-asked') -contains $state.items[$_].decision })
-    $review = @($keys | Where-Object { -not $state.items[$_].action } | ForEach-Object { $state.items[$_].title })
+    $review = @($keys | Where-Object { -not $state.items[$_].action })
+    # Detail goes to the action log: counts and rule ids only. Titles and reasons (names, paths, hosts lines) stay in scam-check.json and scam-check.md.
+    $ruleList = { param($Keys) (@(@($Keys) | ForEach-Object { [string]$state.items[$_].rule } | Select-Object -Unique) -join ', ') }
     $parts = @()
     if ($approved.Count -gt 0) { $parts += "Undid $($approved.Count - $failed.Count) of $($approved.Count) chosen change(s)." }
     elseif ($actionable.Count -eq 0) { $parts += 'Nothing to change.' }
-    if ($failed.Count -gt 0) { $parts += "Not undone: $(@($failed | ForEach-Object { "$($state.items[$_].title) ($($state.items[$_].text))" }) -join '; ')." }
-    if ($left.Count -gt 0) { $parts += "Left as is: $(@($left | ForEach-Object { $state.items[$_].title }) -join '; ')." }
-    if ($review.Count -gt 0) { $parts += "To review: $($review -join '; ')." }
+    if ($failed.Count -gt 0) { $parts += "Not undone: $($failed.Count) ($(& $ruleList $failed))." }
+    if ($left.Count -gt 0) { $parts += "Left as is: $($left.Count) ($(& $ruleList $left))." }
+    if ($review.Count -gt 0) { $parts += "To review: $($review.Count) ($(& $ruleList $review))." }
     $report = ''
     if ($failed.Count -gt 0) { $report = 'Some settings left by the scam could not be undone. Further service is recommended.' }
     @{ Passed = ($failed.Count -eq 0) -and ($approved.Count -gt 0 -or $actionable.Count -eq 0); Detail = ($parts -join ' '); Report = $report }
