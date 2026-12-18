@@ -55,6 +55,12 @@ function Get-WinGetResult {
         '8A15010F' = @('Blocked', $false, $false, 'blocked by policy')
         '8A15001B' = @('Blocked', $false, $false, 'Microsoft Store blocked by policy')
         '8A15001C' = @('Blocked', $false, $false, 'Microsoft Store app blocked by policy')
+        '8A150105' = @('Failed', $false, $false, 'there is no more space on the PC')
+        '8A150104' = @('Failed', $false, $false, 'a required dependency is missing')
+        '8A15010C' = @('Failed', $false, $false, 'the installation was cancelled')
+        '8A15010E' = @('Failed', $false, $false, 'a higher version is already installed')
+        '8A150114' = @('Failed', $false, $false, 'the installer does not support upgrading an existing install')
+        '8A150050' = @('Failed', $false, $false, 'the installed version is unknown, so it cannot be upgraded')
         '8A150107' = @('Failed', $false, $false, 'no network connection')
         '8A150014' = @('Failed', $false, $false, 'the app was not found in the source')
         '8A150016' = @('Failed', $false, $false, 'more than one app matched')
@@ -147,15 +153,30 @@ function Repair-WinGet {
     throw "winget could not be repaired. $($errors -join ' ')"
 }
 
-# Ids are never localized, so a whole-token match works whatever the display language of the table.
+# winget fits its table to the console width and may shorten a long Id with an ellipsis (mojibake once decoded),
+# so each id is queried alone and a long token that is a strict prefix of the id also counts.
+# returnCodes.md: 0x8A150063 (no pin for the package) and 0x8A150014 (no packages found) mean "not pinned".
 function Get-WinGetPinnedIds {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Ids)
-    $r = Invoke-Tool -FilePath $Exe -ArgumentList 'pin', 'list', '--accept-source-agreements', '--disable-interactivity' -TimeoutSec 120
-    if ($r.TimedOut -or [int]$r.ExitCode -ne 0) { throw "winget pin list failed (exit $($r.ExitCode))." }
-    $text = [string]$r.Output
-    foreach ($id in @($Ids | Where-Object { $_ })) {
-        if ($text -match ('(?m)(^|\s)' + [regex]::Escape($id) + '(\s|$)')) { $id }
+    foreach ($id in @($Ids | Where-Object { $_ } | Select-Object -Unique)) {
+        $r = Invoke-Tool -FilePath $Exe -ArgumentList 'pin', 'list', '--id', $id, '--exact', '--accept-source-agreements', '--disable-interactivity' -TimeoutSec 120
+        $code = [int]$r.ExitCode
+        if ($r.TimedOut) { throw 'winget pin list failed (timed out).' }
+        if ($code -ne 0) {
+            if ($code -eq -1978335133 -or $code -eq -1978335212) { continue }
+            throw "winget pin list failed (exit $code)."
+        }
+        $hit = $false
+        foreach ($line in ([string]$r.Output -split '\r?\n')) {
+            foreach ($tok in @($line -split '\s+' | Where-Object { $_ })) {
+                if ($tok -eq $id) { $hit = $true; break }
+                $t = $tok -replace '[^A-Za-z0-9._-]+$', ''
+                if ($t.Length -ge 8 -and $t.Length -lt $id.Length -and $id.StartsWith($t, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true; break }
+            }
+            if ($hit) { break }
+        }
+        if ($hit) { $id }
     }
 }
 
@@ -220,7 +241,9 @@ function Update-WinGetApp {
         return [pscustomobject]@{ Id = $Id; ExitCode = -1; Outcome = 'Failed'; Ok = $false; Reboot = $false; Text = "did not finish within $([int]($TimeoutSec / 60)) minutes" }
     }
     $m = Get-WinGetResult -ExitCode ([int]$r.ExitCode)
-    [pscustomobject]@{ Id = $Id; ExitCode = [int]$r.ExitCode; Outcome = $m.Outcome; Ok = $m.Ok; Reboot = $m.Reboot; Text = $m.Text }
+    $text = $m.Text
+    if ([int]$r.ExitCode -eq -1 -and ([string]$r.Output).Trim()) { $text = "$text - $(([string]$r.Output).Trim())" }
+    [pscustomobject]@{ Id = $Id; ExitCode = [int]$r.ExitCode; Outcome = $m.Outcome; Ok = $m.Ok; Reboot = $m.Reboot; Text = $text }
 }
 
 function Read-AppsState {
@@ -270,7 +293,11 @@ function Invoke-WinGetAppRound {
     $state = Read-AppsState -SessionDirectory $SessionDirectory
     $list = @(Get-WinGetUpgradable -ModulePath $ModulePath)
     $pinned = @()
-    try { $pinned = @(Get-WinGetPinnedIds -Exe $Exe -Ids @($list | ForEach-Object { [string]$_.Id })) } catch { $state.notes = @(@($state.notes) + "Pins could not be read: $($_.Exception.Message)") }
+    $state.excluded = @{}
+    try { $pinned = @(Get-WinGetPinnedIds -Exe $Exe -Ids @($list | ForEach-Object { [string]$_.Id })) } catch {
+        $note = "Pins could not be read: $($_.Exception.Message)"
+        if (@($state.notes) -notcontains $note) { $state.notes = @(@($state.notes) + $note) }
+    }
     $running = @(Get-RunningAppIds -Packages $list)
     $state.asked = $true
     $chosen = @()
@@ -290,9 +317,9 @@ function Invoke-WinGetAppRound {
     Save-AppsState -SessionDirectory $SessionDirectory -State $state
     $offered = @($list | Where-Object { $state.excluded[[string]$_.Id] -ne 'pinned' })
     if ($chosen.Count -eq 0 -and $offered.Count -gt 0) {
-        $detail = 'No app was chosen for update.'
-        if (@($offered | Where-Object { $state.excluded[[string]$_.Id] -eq 'still running' }).Count -gt 0) { $detail = 'No app was updated: the chosen apps were still open.' }
-        return @{ Declined = $true; Detail = $detail }
+        # Approved apps that were still open are not a refusal: return normally so Verify reports them as in use.
+        if (@($offered | Where-Object { $state.excluded[[string]$_.Id] -eq 'still running' }).Count -gt 0) { return @{ NeedsReboot = $false; Updated = 0 } }
+        return @{ Declined = $true; Detail = 'No app was chosen for update.' }
     }
     $reboot = $false
     $updated = 0

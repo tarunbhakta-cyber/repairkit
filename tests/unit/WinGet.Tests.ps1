@@ -25,6 +25,14 @@ Describe 'Get-WinGetResult' {
         }
         (Get-WinGetResult -ExitCode -1978335189).Hex | Should -Be '0x8A15002B'
     }
+    It 'gives plain texts to the install failures' {
+        $r = Get-WinGetResult -ExitCode -1978334971
+        $r.Outcome | Should -Be 'Failed'
+        $r.Ok | Should -BeFalse
+        $r.Text | Should -Match 'no more space'
+        (Get-WinGetResult -ExitCode -1978334956).Text | Should -Match 'does not support upgrading'
+        (Get-WinGetResult -ExitCode -1978335152).Text | Should -Match 'version is unknown'
+    }
     It 'reports unknown codes in hex' {
         $r = Get-WinGetResult -ExitCode -2147024891
         $r.Outcome | Should -Be 'Failed'
@@ -156,11 +164,28 @@ Describe 'Repair-WinGet' {
 }
 
 Describe 'Get-WinGetPinnedIds' {
-    It 'finds pinned ids as whole words in the pin list, whatever the language' {
-        Mock Invoke-Tool -ModuleName WinGet { [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = "Name      ID               Version  Quelle  Pin-Typ`r`n-----------------------------------------------`r`nGit       Git.Git          2.40.0   winget  Pinning`r`n7-Zip     7zip.7zip        23.01    winget  Blocking`r`n" } }
-        $r = @(Get-WinGetPinnedIds -Exe 'C:\w\winget.exe' -Ids @('Git.Git', '7zip.7zip', 'Mozilla.Firefox', 'Git.Gi'))
-        $r | Should -Be @('Git.Git', '7zip.7zip')
-        Should -Invoke Invoke-Tool -ModuleName WinGet -ParameterFilter { $FilePath -eq 'C:\w\winget.exe' -and ($ArgumentList -join ' ') -eq 'pin list --accept-source-agreements --disable-interactivity' }
+    It 'queries each id alone and finds a pinned id whatever the language' {
+        Mock Invoke-Tool -ModuleName WinGet {
+            if (($ArgumentList -join ' ') -like '*--id Git.Git *') { [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = "Name      ID               Version  Quelle  Pin-Typ`r`n-----------------------------------------------`r`nGit       Git.Git          2.40.0   winget  Pinning`r`n" } }
+            else { [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = "Name      ID               Version  Quelle  Pin-Typ`r`n-----------------------------------------------`r`n" } }
+        }
+        $r = @(Get-WinGetPinnedIds -Exe 'C:\w\winget.exe' -Ids @('Git.Git', 'Mozilla.Firefox', 'Git.Gi'))
+        $r | Should -Be @('Git.Git')
+        Should -Invoke Invoke-Tool -ModuleName WinGet -Times 3 -Exactly
+        Should -Invoke Invoke-Tool -ModuleName WinGet -Times 1 -ParameterFilter { $FilePath -eq 'C:\w\winget.exe' -and ($ArgumentList -join ' ') -eq 'pin list --id Mozilla.Firefox --exact --accept-source-agreements --disable-interactivity' }
+    }
+    It 'detects an id that winget shortened with an ellipsis' {
+        $moji = ([string][char]0xE2) + [char]0x20AC + [char]0xA6
+        Mock Invoke-Tool -ModuleName WinGet { [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = "Name  Id  Version`r`n------`r`nBuild Tools  Microsoft.VisualStudio.2022.Bu$moji  17.1  winget  Pinning`r`n" } }
+        @(Get-WinGetPinnedIds -Exe 'w.exe' -Ids @('Microsoft.VisualStudio.2022.BuildTools')) | Should -Be @('Microsoft.VisualStudio.2022.BuildTools')
+    }
+    It 'does not treat a header-only table as pinned' {
+        Mock Invoke-Tool -ModuleName WinGet { [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = "Name Id Version`r`n" } }
+        @(Get-WinGetPinnedIds -Exe 'w.exe' -Ids @('Microsoft.Edge')).Count | Should -Be 0
+    }
+    It 'treats the documented no-pin result as not pinned' {
+        Mock Invoke-Tool -ModuleName WinGet { [pscustomobject]@{ ExitCode = -1978335133; TimedOut = $false; Output = 'There is no pin for the package.' } }
+        @(Get-WinGetPinnedIds -Exe 'w.exe' -Ids @('A.A')).Count | Should -Be 0
     }
     It 'throws when the pin list cannot be read' {
         Mock Invoke-Tool -ModuleName WinGet { [pscustomobject]@{ ExitCode = 1; TimedOut = $false; Output = 'error' } }
@@ -208,6 +233,10 @@ Describe 'Update-WinGetApp' {
             ($ArgumentList -join ' ') -eq 'upgrade --id Git.Git --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget'
         }
     }
+    It 'includes the launch error text when the program could not start' {
+        Mock Invoke-Tool -ModuleName WinGet { [pscustomobject]@{ ExitCode = -1; Output = 'Failed to start: access denied'; TimedOut = $false } }
+        (Update-WinGetApp -Exe 'w.exe' -Id 'A.A').Text | Should -Match 'access denied'
+    }
     It 'reports a timeout as a failure' {
         Mock Invoke-Tool -ModuleName WinGet { [pscustomobject]@{ ExitCode = -1; Output = ''; TimedOut = $true } }
         $r = Update-WinGetApp -Exe 'w.exe' -Id 'A.A' -TimeoutSec 60
@@ -251,6 +280,30 @@ Describe 'Invoke-WinGetAppRound' {
         $r.Declined | Should -BeTrue
         $r.Detail | Should -Match 'No app was chosen'
         Should -Invoke Update-WinGetApp -ModuleName WinGet -Times 0
+    }
+    It 'returns normally, not Declined, when every chosen app was still open' {
+        Mock Get-RunningAppIds -ModuleName WinGet { @('Git.Git', 'Google.Chrome') }
+        $r = Invoke-WinGetAppRound -Exe 'w.exe' -ModulePath 'm' -SessionDirectory $script:dir -Confirm $script:confirm
+        $r.ContainsKey('Declined') | Should -BeFalse
+        $r.Updated | Should -Be 0
+        Should -Invoke Update-WinGetApp -ModuleName WinGet -Times 0
+    }
+    It 'drops last round exclusions when a later round updates the app' {
+        Mock Get-RunningAppIds -ModuleName WinGet { @('Google.Chrome') }
+        Invoke-WinGetAppRound -Exe 'w.exe' -ModulePath 'm' -SessionDirectory $script:dir -Confirm $script:confirm | Out-Null
+        (Read-AppsState -SessionDirectory $script:dir).excluded['Google.Chrome'] | Should -Be 'still running'
+        Mock Get-RunningAppIds -ModuleName WinGet { @() }
+        Invoke-WinGetAppRound -Exe 'w.exe' -ModulePath 'm' -SessionDirectory $script:dir -Confirm $script:confirm | Out-Null
+        (Read-AppsState -SessionDirectory $script:dir).excluded.ContainsKey('Google.Chrome') | Should -BeFalse
+        Mock Get-WinGetUpgradable -ModuleName WinGet { @() }
+        $v = Test-WinGetAppsDone -ModulePath 'm' -SessionDirectory $script:dir
+        $v.Report | Should -Not -Match 'Google Chrome'
+        $v.Detail | Should -Not -Match 'open'
+    }
+    It 'does not repeat the pins note every round' {
+        Mock Get-WinGetPinnedIds -ModuleName WinGet { throw 'winget pin list failed (exit 1).' }
+        1..2 | ForEach-Object { Invoke-WinGetAppRound -Exe 'w.exe' -ModulePath 'm' -SessionDirectory $script:dir -Confirm $script:confirm | Out-Null }
+        @((Read-AppsState -SessionDirectory $script:dir).notes).Count | Should -Be 1
     }
     It 'tells the technician to close a running app and skips it while it is still open' {
         Mock Get-RunningAppIds -ModuleName WinGet { @('Google.Chrome') }
