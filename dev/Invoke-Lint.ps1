@@ -12,7 +12,9 @@ if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
     exit 2
 }
 Import-Module PSScriptAnalyzer
-if (-not $Path) {
+# powershell.exe -File passes "a,b" as one string: split it here.
+$Path = @($Path | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object { $_.Trim() })
+if ($Path.Count -eq 0) {
     $Path = @(git -C $root ls-files '*.ps1' '*.psm1' | ForEach-Object { Join-Path $root $_ })
 }
 $rules = @(
