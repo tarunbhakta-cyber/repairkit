@@ -79,9 +79,9 @@ function Format-Date {
 
 function Get-EventLevel {
     # 1 Critical, 2 Error, 3 Warning, 4 Information, 0 unknown (old packages).
-    param($Event)
-    if ($null -ne $Event.Level -and [string]$Event.Level -ne "") { return [int]$Event.Level }
-    switch -Regex ([string]$Event.LevelDisplayName) {
+    param($EventRecord)
+    if ($null -ne $EventRecord.Level -and [string]$EventRecord.Level -ne "") { return [int]$EventRecord.Level }
+    switch -Regex ([string]$EventRecord.LevelDisplayName) {
         "Critical" { return 1 }
         "Error" { return 2 }
         "Warning" { return 3 }
@@ -399,14 +399,14 @@ function Test-ShutdownNeverCompleted {
 }
 $fastStartupOn = ($metadata -and $metadata.fastStartupEnabled -eq $true)
 
-foreach ($event in $events) {
-    $provider = [string]$event.ProviderName
-    $id = [int]$event.Id
-    $level = Get-EventLevel $event
+foreach ($evt in $events) {
+    $provider = [string]$evt.ProviderName
+    $id = [int]$evt.Id
+    $level = Get-EventLevel $evt
     $isProblem = ($level -le 3)   # includes 0 (unknown) for old packages
-    $fullMessage = [string]$event.Message
+    $fullMessage = [string]$evt.Message
     $message = Get-ShortText $fullMessage
-    $time = ConvertTo-DateSafe $event.TimeCreated
+    $time = ConvertTo-DateSafe $evt.TimeCreated
     $line = "$(Format-Date $time) $provider ${id}: $message"
 
     # ---- WHEA hardware errors ----
@@ -470,7 +470,7 @@ foreach ($event in $events) {
 
     # ---- Unexpected shutdowns ----
     if ($provider -match "Kernel-Power" -and $id -eq 41) {
-        $data = $event.EventData
+        $data = $evt.EventData
         if ($data -and $data.BugcheckCode -and [string]$data.BugcheckCode -ne "0") {
             Add-Finding "Thermal or power" 2 "Unexpected restart caused by a blue screen (see bugcheck evidence). $line" -Key "kp41-bsod" -Time $time
         } elseif ($data -and $data.PowerButtonTimestamp -and [string]$data.PowerButtonTimestamp -ne "0") {
@@ -675,7 +675,6 @@ if ($batteryInfo -and $batteryInfo.batteries) {
     }
 }
 
-$malwareSeen = $false
 if ($security) {
     $otherAvActive = $false
     foreach ($av in @($security.antivirusProducts | Where-Object { $_ })) {
