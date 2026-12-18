@@ -118,11 +118,14 @@ function Get-InteractiveUser {
 }
 
 function Get-ShellFolderValue {
-    param([Parameter(Mandatory)][string]$Sid)
-    $guid = '{374DE290-123F-4565-9164-39C4925E467B}'
+    param(
+        [Parameter(Mandatory)][string]$Sid,
+        # Default: the Downloads folder GUID. 'Desktop' reads the desktop folder.
+        [string]$Name = '{374DE290-123F-4565-9164-39C4925E467B}'
+    )
     $key = "Registry::HKEY_USERS\$Sid\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
-    $item = Get-ItemProperty -LiteralPath $key -Name $guid -ErrorAction SilentlyContinue
-    if ($item) { return $item.$guid }
+    $item = Get-ItemProperty -LiteralPath $key -Name $Name -ErrorAction SilentlyContinue
+    if ($item -and $item.PSObject.Properties[$Name]) { return [string]$item.PSObject.Properties[$Name].Value }
     return $null
 }
 
@@ -142,4 +145,45 @@ function Get-UserDownloadsFolder {
     return $public
 }
 
-Export-ModuleMember -Function Invoke-Tool, ConvertFrom-ToolOutput, Test-Internet, Get-InteractiveUser, Get-ShellFolderValue, Get-UserDownloadsFolder
+# User hives loaded right now (signed-in users and services running as them). Signed-out users' hives are not loaded.
+function Get-LoadedUserSid {
+    [CmdletBinding()]
+    param()
+    @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue |
+        ForEach-Object { [string]$_.PSChildName } |
+        Where-Object { $_ -match '^S-1-5-21-[\d-]+$' })
+}
+
+# Uninstall entries. Default: machine (64/32-bit) and the current user. -AllUsers: machine and every loaded user hive.
+function Get-ArpEntry {
+    [CmdletBinding()]
+    param([switch]$AllUsers)
+    $roots = @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'; Scope = 'Machine' },
+        @{ Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'; Scope = 'Machine32' }
+    )
+    if ($AllUsers) {
+        foreach ($sid in @(Get-LoadedUserSid)) {
+            $roots += @{ Path = "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Uninstall"; Scope = "User:$sid" }
+        }
+    } else {
+        $roots += @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'; Scope = 'User' }
+    }
+    foreach ($root in $roots) {
+        foreach ($k in @(Get-ChildItem -LiteralPath $root.Path -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $p) { continue }
+            $get = { param($n) $x = $p.PSObject.Properties[$n]; if ($x -and $null -ne $x.Value) { [string]$x.Value } else { '' } }
+            $dn = & $get 'DisplayName'
+            if (-not $dn) { continue }
+            [pscustomobject]@{
+                DisplayName = $dn; InstallLocation = (& $get 'InstallLocation'); DisplayIcon = (& $get 'DisplayIcon')
+                Publisher = (& $get 'Publisher'); DisplayVersion = (& $get 'DisplayVersion'); InstallDate = (& $get 'InstallDate')
+                UninstallString = (& $get 'UninstallString'); QuietUninstallString = (& $get 'QuietUninstallString')
+                KeyPath = [string]$k.Name; KeyName = [string]$k.PSChildName; Scope = [string]$root.Scope
+            }
+        }
+    }
+}
+
+Export-ModuleMember -Function Invoke-Tool, ConvertFrom-ToolOutput, Test-Internet, Get-InteractiveUser, Get-ShellFolderValue, Get-UserDownloadsFolder, Get-LoadedUserSid, Get-ArpEntry

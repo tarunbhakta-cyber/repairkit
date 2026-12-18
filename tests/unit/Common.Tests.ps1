@@ -96,3 +96,48 @@ Describe 'Get-InteractiveUser profile path' {
         (Get-InteractiveUser).ProfilePath | Should -Be 'C:\Users\Someone'
     }
 }
+Describe 'Get-ArpEntry' {
+    BeforeEach {
+        $script:sid = 'S-1-5-21-1000-2000-3000-1001'
+        Mock Get-LoadedUserSid -ModuleName Common { $script:sid }
+        Mock Get-ChildItem -ModuleName Common {
+            if ($LiteralPath -eq "Registry::HKEY_USERS\$script:sid\Software\Microsoft\Windows\CurrentVersion\Uninstall") {
+                return @([pscustomobject]@{ PSPath = 'fake:user'; Name = "HKEY_USERS\$script:sid\Software\Microsoft\Windows\CurrentVersion\Uninstall\AnyDesk"; PSChildName = 'AnyDesk' })
+            }
+            if ($LiteralPath -eq 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall') {
+                return @([pscustomobject]@{ PSPath = 'fake:hkcu'; Name = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Admin'; PSChildName = 'Admin' })
+            }
+            if ($LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') {
+                return @([pscustomobject]@{ PSPath = 'fake:machine'; Name = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NoName'; PSChildName = 'NoName' })
+            }
+            @()
+        }
+        Mock Get-ItemProperty -ModuleName Common {
+            switch ($LiteralPath) {
+                'fake:user' { [pscustomobject]@{ DisplayName = 'AnyDesk'; Publisher = 'AnyDesk Software GmbH'; InstallDate = '20261210'; UninstallString = '"C:\Program Files (x86)\AnyDesk\AnyDesk.exe" --uninstall' } }
+                'fake:hkcu' { [pscustomobject]@{ DisplayName = 'Admin Tool' } }
+                'fake:machine' { [pscustomobject]@{ Publisher = 'Nobody' } }
+            }
+        }
+    }
+    It 'reads every loaded user hive instead of HKCU with -AllUsers and returns the uninstall fields' {
+        $e = @(Get-ArpEntry -AllUsers)
+        $e.Count | Should -Be 1
+        $e[0].DisplayName | Should -Be 'AnyDesk'
+        $e[0].Publisher | Should -Be 'AnyDesk Software GmbH'
+        $e[0].InstallDate | Should -Be '20261210'
+        $e[0].QuietUninstallString | Should -Be ''
+        $e[0].Scope | Should -Be "User:$script:sid"
+        $e[0].KeyName | Should -Be 'AnyDesk'
+    }
+    It 'keeps reading HKCU without the switch' {
+        @(Get-ArpEntry | ForEach-Object { $_.DisplayName }) | Should -Be @('Admin Tool')
+    }
+}
+
+Describe 'Get-ShellFolderValue -Name' {
+    It 'reads the named value from the user hive' {
+        Mock Get-ItemProperty -ModuleName Common { [pscustomobject]@{ Desktop = '%USERPROFILE%\Desktop' } } -ParameterFilter { $Name -eq 'Desktop' }
+        Get-ShellFolderValue -Sid 'S-1-5-21-1-2-3-1001' -Name 'Desktop' | Should -Be '%USERPROFILE%\Desktop'
+    }
+}

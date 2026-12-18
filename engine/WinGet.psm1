@@ -180,21 +180,6 @@ function Get-WinGetPinnedIds {
     }
 }
 
-function Get-ArpEntry {
-    [CmdletBinding()]
-    param()
-    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall') {
-        foreach ($k in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
-            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
-            if (-not $p) { continue }
-            $get = { param($n) $x = $p.PSObject.Properties[$n]; if ($x -and $null -ne $x.Value) { [string]$x.Value } else { '' } }
-            $dn = & $get 'DisplayName'
-            if (-not $dn) { continue }
-            [pscustomobject]@{ DisplayName = $dn; InstallLocation = (& $get 'InstallLocation'); DisplayIcon = (& $get 'DisplayIcon') }
-        }
-    }
-}
-
 # Folders too broad to name one app: the program and data roots, the profiles folder, every profile and its
 # AppData roots (per-user installs go to AppData\Local\Programs\<app>). Read-only; no user name is hard-coded.
 function Get-RunningAppDenyRoot {
@@ -441,4 +426,4 @@ function Test-WinGetAppsDone {
     @{ Passed = $passed; Detail = (@($parts | Where-Object { $_ }) -join ' '); Report = ($report -join ' ') }
 }
 
-Export-ModuleMember -Function Test-RunningAsSystem, Find-WinGetExe, Get-WinGetResult, Invoke-WinGetWorker, Get-WinGetUpgradable, Get-WinGetClientModulePath, Repair-WinGet, Get-WinGetPinnedIds, Get-ArpEntry, Get-RunningAppIds, Update-WinGetApp, Read-AppsState, Save-AppsState, Invoke-WinGetAppRound, Test-WinGetAppsDone
+Export-ModuleMember -Function Test-RunningAsSystem, Find-WinGetExe, Get-WinGetResult, Invoke-WinGetWorker, Get-WinGetUpgradable, Get-WinGetClientModulePath, Repair-WinGet, Get-WinGetPinnedIds, Get-RunningAppIds, Update-WinGetApp, Read-AppsState, Save-AppsState, Invoke-WinGetAppRound, Test-WinGetAppsDone

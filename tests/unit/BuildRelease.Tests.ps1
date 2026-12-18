@@ -34,7 +34,7 @@ Describe 'Build-Release' {
         $script:manifest.zip.sha256 | Should -Be (Get-FileSha256 $script:build.ZipPath)
     }
     It 'packages the kit and leaves out tests, docs and dev tools' {
-        foreach ($f in 'RepairKit-Console.ps1', 'RepairKit.cmd', 'engine\FixRunner.psm1', 'fixes\Print.Spooler.ps1', 'launcher\KitUpdate.psm1', 'labor-times.json') {
+        foreach ($f in 'RepairKit-Console.ps1', 'RepairKit.cmd', 'engine\FixRunner.psm1', 'fixes\Print.Spooler.ps1', 'launcher\KitUpdate.psm1', 'labor-times.json', 'engine\remote-tools.json') {
             Test-Path -LiteralPath (Join-Path $script:x $f) | Should -BeTrue -Because $f
         }
         foreach ($d in 'tests', 'docs', 'dev', '.superpowers') { Test-Path -LiteralPath (Join-Path $script:x $d) | Should -BeFalse -Because $d }
