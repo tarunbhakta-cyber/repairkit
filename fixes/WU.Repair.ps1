@@ -45,6 +45,9 @@
     Snapshot = { param($Ctx) @(@{ Type = 'Service'; Name = 'wuauserv' }, @{ Type = 'Service'; Name = 'bits' }, @{ Type = 'Service'; Name = 'cryptsvc' }) }
     Steps = @(
         @{ Name = 'Reset Windows Update components'; Run = { param($Ctx)
+            # Look for repair media first (read-only; cached in the session) so every Verify can name the ISO needed
+            # and recommend a reinstall, even when DISM fails later and the media rungs are skipped.
+            try { $null = Resolve-RepairMedia -SessionDirectory $Ctx.SessionDirectory -ToolsDir ([string]$Ctx['ToolsDir']) } catch { }
             # Every service action is bounded: sc.exe returns at once and Get-Service is polled to a deadline.
             $waitMs = 60000; $pollMs = 500
             if ($Ctx -is [hashtable]) {
@@ -97,7 +100,11 @@
                 if (-not (& $waitFor $n 'Running')) { throw "The $n service did not start within $secs s (sc start exit $($st.ExitCode): $(([string]$st.Output).Trim()))." }
             }
         } },
-        @{ Name = 'Repair the component store online'; Run = { param($Ctx) Invoke-DismRestoreHealth -TimeoutSec 7200 } },
+        @{ Name = 'Repair the component store online'; Run = { param($Ctx)
+            # Normally cached by the reset rung; looked up here too in case that rung did not run.
+            try { $null = Resolve-RepairMedia -SessionDirectory $Ctx.SessionDirectory -ToolsDir ([string]$Ctx['ToolsDir']) } catch { }
+            Invoke-DismRestoreHealth -TimeoutSec 7200
+        } },
         @{
             Name = 'Repair the component store from installation media'
             When = { param($Ctx)

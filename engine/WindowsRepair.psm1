@@ -116,10 +116,15 @@ function Get-CbsCorruptPayloadVersion {
 }
 
 # The base-spec CBS rule: an ISO source only helps when the damaged payload is not newer than the ISO.
+# Only payloads versioned like the OS image (same Major.Minor) are compared: legacy components such as
+# Internet Explorer carry their own numbering (11.0.<build>.x) and would always look newer than 10.0.<build>.x.
 function Test-CbsPayloadNewer {
     [CmdletBinding()]
     param([Parameter(Mandatory)][version]$ImageVersion, [string]$Path = (Join-Path $env:SystemRoot 'Logs\CBS\CBS.log'))
-    foreach ($v in @(Get-CbsCorruptPayloadVersion -Path $Path)) { if ($v -gt $ImageVersion) { return $true } }
+    foreach ($v in @(Get-CbsCorruptPayloadVersion -Path $Path)) {
+        if ($v.Major -ne $ImageVersion.Major -or $v.Minor -ne $ImageVersion.Minor) { continue }
+        if ($v -gt $ImageVersion) { return $true }
+    }
     $false
 }
 
@@ -285,7 +290,8 @@ function Test-BitLockerOn {
     try {
         $v = @(Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftVolumeEncryption' -ClassName 'Win32_EncryptableVolume' -Filter "DriveLetter='$Drive'" -ErrorAction Stop) | Where-Object { $null -ne $_ } | Select-Object -First 1
     } catch { return $null }
-    if (-not $v) { return $false }
+    # No volume answered for the system drive: the status is unknown, so the technician is asked.
+    if (-not $v) { return $null }
     $ps = $v.PSObject.Properties['ProtectionStatus']
     $cs = $v.PSObject.Properties['ConversionStatus']
     if (-not $ps -or -not $cs -or $null -eq $ps.Value -or $null -eq $cs.Value) { return $null }

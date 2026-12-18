@@ -124,6 +124,12 @@ Describe 'CBS heuristic' {
         Test-CbsPayloadNewer -ImageVersion ([version]'10.0.26100.1742') -Path $script:clean | Should -BeFalse
         Test-CbsPayloadNewer -ImageVersion ([version]'10.0.26100.1742') -Path (Join-Path $TestDrive 'nope.log') | Should -BeFalse
     }
+    It 'ignores legacy payloads versioned outside the image Major.Minor (Internet Explorer 11.0.x)' {
+        $ie = Join-Path $TestDrive 'CBS-ie.log'
+        Set-Content -LiteralPath $ie -Encoding ASCII -Value "2026-12-10 10:00:03, Info                  CBS    (p)`tCSI Payload Corrupt`t(n)`t`t`tamd64_microsoft-windows-ie-htmlrendering_31bf3856ad364e35_11.0.26100.1_none_0123456789abcdef\mshtml.dll"
+        @(Get-CbsCorruptPayloadVersion -Path $ie) | Should -Contain ([version]'11.0.26100.1')
+        Test-CbsPayloadNewer -ImageVersion ([version]'10.0.26100.1742') -Path $ie | Should -BeFalse
+    }
 }
 
 Describe 'Test-RepairImage' {
@@ -263,6 +269,11 @@ Describe 'Test-BitLockerOn' {
     It 'is unknown when the status cannot be read' {
         Mock Get-CimInstance -ModuleName WindowsRepair { throw 'Invalid namespace' }
         Test-BitLockerOn | Should -BeNullOrEmpty
+    }
+    It 'is unknown (not off) when no volume matches the system drive' {
+        Mock Get-CimInstance -ModuleName WindowsRepair { }
+        $r = Test-BitLockerOn
+        $null -eq $r | Should -BeTrue
     }
 }
 

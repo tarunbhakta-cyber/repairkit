@@ -200,7 +200,18 @@ Describe 'WU.Repair rungs' {
             Mock Remove-Item { throw 'nothing is ever deleted' }
             Mock Stop-Service { throw 'unbounded Stop-Service must not be used' }
             Mock Start-Service { throw 'unbounded Start-Service must not be used' }
+            Mock Resolve-RepairMedia { New-Media -Found $false }
             $script:run = (Get-Step 'Reset Windows Update components').Run
+        }
+        It 'looks for repair media first, so every later Verify can name the ISO needed' {
+            $script:ctx.ToolsDir = 'D:\kit\tools'
+            & $script:run $script:ctx
+            Should -Invoke Resolve-RepairMedia -Times 1 -ParameterFilter { $SessionDirectory -eq $script:ctx.SessionDirectory -and $ToolsDir -eq 'D:\kit\tools' }
+        }
+        It 'still resets when looking for media fails' {
+            Mock Resolve-RepairMedia { throw 'Get-WindowsImage failed' }
+            & $script:run $script:ctx
+            $script:renamed.Count | Should -Be 2
         }
         It 'stops the services, renames both caches with a timestamp and starts the services' {
             & $script:run $script:ctx
@@ -253,12 +264,26 @@ Describe 'WU.Repair rungs' {
             Mock Dismount-RepairIso { }
         }
         It 'repairs online through Windows Update' {
+            Mock Resolve-RepairMedia { New-Media -Found $false }
             Mock Invoke-DismRestoreHealth { @{ NeedsReboot = $false } }
             $out = & (Get-Step 'Repair the component store online').Run $script:ctx
             $out.NeedsReboot | Should -BeFalse
             Should -Invoke Invoke-DismRestoreHealth -Times 1 -ParameterFilter { -not $Source -and $TimeoutSec -eq 7200 }
         }
+        It 'looks for repair media before the online repair, so a failed repair can name the ISO needed' {
+            Mock Resolve-RepairMedia { New-Media -Found $false }
+            Mock Invoke-DismRestoreHealth { throw 'DISM RestoreHealth failed (exit 0x800F081F)' }
+            { & (Get-Step 'Repair the component store online').Run $script:ctx } | Should -Throw '*0x800F081F*'
+            Should -Invoke Resolve-RepairMedia -Times 1 -ParameterFilter { $SessionDirectory -eq $script:ctx.SessionDirectory -and $ToolsDir -eq 'D:\kit\tools' }
+        }
+        It 'still repairs online when looking for media fails' {
+            Mock Resolve-RepairMedia { throw 'Get-WindowsImage failed' }
+            Mock Invoke-DismRestoreHealth { @{ NeedsReboot = $false } }
+            & (Get-Step 'Repair the component store online').Run $script:ctx | Out-Null
+            Should -Invoke Invoke-DismRestoreHealth -Times 1
+        }
         It 'passes a DISM restart request on' {
+            Mock Resolve-RepairMedia { New-Media -Found $false }
             Mock Invoke-DismRestoreHealth { @{ NeedsReboot = $true } }
             (& (Get-Step 'Repair the component store online').Run $script:ctx).NeedsReboot | Should -BeTrue
         }
