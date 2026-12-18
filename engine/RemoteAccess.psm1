@@ -32,7 +32,9 @@ function Read-RemoteToolCatalog {
     $readList = { param($Entry, [string]$Field, [string]$Id)
         foreach ($x in @(Get-RaProp $Entry $Field | Where-Object { $null -ne $_ })) {
             if (-not ($x -is [string]) -or -not $x.Trim()) { & $bad "$Id has an empty or non-text entry in $Field" }
-            if (($x -replace '[*?]', '').Trim().Length -lt 3) { & $bad "$Id pattern '$x' in $Field is too broad" }
+            $lit = $x -replace '[*?]', ''
+            if ($Field -in 'processes', 'files') { $lit = $lit -replace '(?i)\.exe$', '' }
+            if ($lit.Trim().Length -lt 3) { & $bad "$Id pattern '$x' in $Field is too broad" }
             $x
         }
     }
@@ -58,7 +60,7 @@ function Read-RemoteToolCatalog {
         $trusted = Get-RaProp $t 'trusted'
         if (-not ($trusted -is [bool])) { & $bad "${id}: trusted must be true or false" }
         # Shop decision: Kaseya is the only trusted remote tool.
-        if ($trusted -and $id -notmatch '^kaseya') { & $bad "${id}: only the shop tool (Kaseya) may be trusted" }
+        if ($trusted -and $id -ne 'kaseya') { & $bad "${id}: only the shop tool (Kaseya) may be trusted" }
         $displayNames = @(& $readList $t 'displayNames' $id)
         $signers = @(& $readList $t 'signers' $id)
         $products = @(& $readList $t 'products' $id)

@@ -66,6 +66,10 @@ Describe 'Read-RemoteToolCatalog validation' {
         @{ Case = 'an unknown schema'; Make = { New-CatalogFile @(New-ToolDef) -Schema 2 }; Msg = '*unsupported schema*' }
         @{ Case = 'a duplicate id'; Make = { New-CatalogFile @((New-ToolDef), (New-ToolDef)) }; Msg = '*duplicate id*' }
         @{ Case = 'a trusted tool that is not Kaseya'; Make = { New-CatalogFile @(New-ToolDef -Trusted $true) }; Msg = '*only the shop tool*' }
+        @{ Case = 'a second trusted tool whose id starts with kaseya'; Make = { New-CatalogFile @((New-ToolDef -Id 'kaseya-evil' -Trusted $true)) }; Msg = '*only the shop tool*' }
+        @{ Case = 'a processes pattern of *.exe'; Make = { $t = New-ToolDef; $t['processes'] = @('*.exe'); New-CatalogFile @($t) }; Msg = '*too broad*' }
+        @{ Case = 'a files pattern of ?.exe'; Make = { $t = New-ToolDef; $t['files'] = @('?.exe'); New-CatalogFile @($t) }; Msg = '*too broad*' }
+        @{ Case = 'a processes pattern of ??.exe'; Make = { $t = New-ToolDef; $t['processes'] = @('??.exe'); New-CatalogFile @($t) }; Msg = '*too broad*' }
         @{ Case = 'a pattern that matches almost anything'; Make = { $t = New-ToolDef; $t['displayNames'] = @('*'); New-CatalogFile @($t) }; Msg = '*too broad*' }
         @{ Case = 'an exe pattern without .exe'; Make = { $t = New-ToolDef; $t['processes'] = @('SampleTool'); New-CatalogFile @($t) }; Msg = '*must end in .exe*' }
         @{ Case = 'a tool with nothing to match on'; Make = { New-CatalogFile @([ordered]@{ id = 'empty-tool'; name = 'Empty'; trusted = $false; services = @('EmptySvc') }) }; Msg = '*nothing to match on*' }
