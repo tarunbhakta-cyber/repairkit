@@ -201,9 +201,38 @@ function Test-RaUnder {
     $false
 }
 
-# Where installed programs live (a trusted tool's files must be here or validly signed).
+# Where installed programs live (used only to tell an installed program from a portable one).
 function Get-RaInstallRoot {
     @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432, $env:ProgramData) | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') } | Select-Object -Unique)
+}
+
+# Folders where the trusted shop tool (Kaseya, the only trusted catalog id) installs. ProgramData is not one.
+function Get-RaTrustRoot {
+    @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ } |
+        ForEach-Object { (([string]$_).TrimEnd('\')) + '\Kaseya' } | Select-Object -Unique)
+}
+
+# True when the path, after resolving '..' and '.', is inside one of the roots.
+function Test-RaUnderTrustRoot {
+    param([AllowEmptyString()][AllowNull()][string]$Path, [AllowEmptyCollection()][string[]]$Roots)
+    if (-not $Path) { return $false }
+    $full = ''
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { return $false }
+    Test-RaUnder $full $Roots
+}
+
+# Authenticode decides whenever the file could be read; a path is proof only when it could not.
+# Returns 'Proven', 'Lookalike' or 'Unproven' (nothing to judge by: no path and no readable file).
+function Get-RaTrustVerdict {
+    param($Tool, $Facts, [AllowEmptyString()][string]$Path, [AllowEmptyCollection()][string[]]$TrustRoots)
+    $status = [string](Get-RaProp $Facts 'SignatureStatus')
+    if ($null -ne $Facts -and $status -and $status -ne 'Unknown') {
+        if ($status -eq 'Valid' -and (Test-RaLike ([string](Get-RaProp $Facts 'Signer')) $Tool.Signers)) { return 'Proven' }
+        return 'Lookalike'
+    }
+    if (-not $Path) { return 'Unproven' }
+    if (Test-RaUnderTrustRoot $Path $TrustRoots) { return 'Proven' }
+    'Lookalike'
 }
 
 function ConvertTo-RaDate {
@@ -346,6 +375,8 @@ function Get-RaPortableCandidate {
             foreach ($f in @(Get-ChildItem -LiteralPath $d -File -Filter '*.exe' -Force -ErrorAction SilentlyContinue | Select-Object -First $MaxPerFolder)) {
                 if ($total -ge $MaxTotal) { return }
                 if ($f.Length -gt $MaxBytes) { continue }
+                # Cloud-only placeholders (OneDrive etc.) would be downloaded by a signature check: skip them.
+                if ([int]$f.Attributes -band (0x1000 -bor 0x40000 -bor 0x400000)) { continue }
                 $total++
                 [pscustomobject]@{ Path = $f.FullName; Name = $f.Name; Length = [long]$f.Length; Created = $f.CreationTime; Modified = $f.LastWriteTime }
             }
@@ -353,30 +384,22 @@ function Get-RaPortableCandidate {
     }
 }
 
-# One evidence record. A trusted tool's file outside the install folders that is not validly signed
-# by the tool's signer is a look-alike: never trusted.
+# One evidence record. A trusted tool's hit that is not proven (see Get-RaTrustVerdict) is a look-alike: never trusted.
 function New-RaHit {
     param(
         $Match, [string]$Kind, [string]$Source, [string]$Path = '', [string]$InstallDate = '', [bool]$Running = $false,
-        $Facts = $null, [hashtable]$Extra = @{}, [AllowEmptyCollection()][string[]]$InstallRoots = @()
+        $Facts = $null, [hashtable]$Extra = @{}, [string]$Verdict = 'Proven'
     )
     $tool = $Match.Tool
     $signer = [string](Get-RaProp $Facts 'Signer')
     $status = [string](Get-RaProp $Facts 'SignatureStatus')
     $id = [string]$tool.Id; $name = [string]$tool.Name; $trusted = [bool]$tool.Trusted
     $matched = [string]$Match.Matched
-    if ($trusted) {
-        # A name match is only a candidate: proof is the install root or a valid signature by the tool's signer.
-        $proofPath = $Path
-        if ($Kind -eq 'Installed') { $proofPath = ([string]$Extra['InstallLocation']).TrimEnd('\') + '\x' }
-        $inPlace = Test-RaUnder $proofPath $InstallRoots
-        $signed = ($status -eq 'Valid') -and (Test-RaLike $signer $tool.Signers)
-        if (-not $inPlace -and -not $signed) {
-            $id = "$($tool.Id)-lookalike"
-            $name = "Unknown program named like $($tool.Name)"
-            $trusted = $false
-            $matched = "$matched (named like the shop tool, but not installed or signed like it)"
-        }
+    if ($trusted -and $Verdict -ne 'Proven') {
+        $id = "$($tool.Id)-lookalike"
+        $name = "Unknown program named like $($tool.Name)"
+        $trusted = $false
+        $matched = "$matched (named like the shop tool, but not installed or signed like it)"
     }
     $h = [ordered]@{
         ToolId = $id; ToolName = $name; Trusted = $trusted; Kind = $Kind; Source = $Source; Matched = $matched
@@ -391,6 +414,7 @@ function Find-RemoteAccessHit {
     param([Parameter(Mandatory)]$Catalog)
     $sysRoot = ([string]$env:SystemRoot).TrimEnd('\')
     $installRoots = @(Get-RaInstallRoot)
+    $trustRoots = @(Get-RaTrustRoot)
     $hits = New-Object System.Collections.Generic.List[object]
     $procs = @(Get-RaProcess)
     $running = @{}
@@ -401,8 +425,16 @@ function Find-RemoteAccessHit {
         Get-RaCachedFacts -Path $Path
     }
     $leaf = { param([string]$Path) if ($Path) { Split-Path -Leaf $Path } else { '' } }
-    $add = { param($Match, [string]$Kind, [string]$Source, [string]$Path, [string]$InstallDate, [bool]$IsRunning, $Facts, [hashtable]$Extra)
-        $hits.Add((New-RaHit -Match $Match -Kind $Kind -Source $Source -Path $Path -InstallDate $InstallDate -Running $IsRunning -Facts $Facts -Extra $Extra -InstallRoots $installRoots))
+    # Hits are recorded with a verdict and built at the end, so an unproven Installed/Service/Process hit
+    # can borrow proof from another proven hit of the same tool.
+    $recs = New-Object System.Collections.Generic.List[object]
+    $add = { param($Match, [string]$Kind, [string]$Source, [string]$Path, [string]$InstallDate, [bool]$IsRunning, $Facts, [hashtable]$Extra, [string]$ProofPath)
+        $verdict = 'Proven'
+        if ([bool]$Match.Tool.Trusted) {
+            if (-not $PSBoundParameters.ContainsKey('ProofPath')) { $ProofPath = $Path }
+            $verdict = Get-RaTrustVerdict -Tool $Match.Tool -Facts $Facts -Path $ProofPath -TrustRoots $trustRoots
+        }
+        $recs.Add([pscustomobject]@{ Match = $Match; Kind = $Kind; Source = $Source; Path = $Path; Date = $InstallDate; Running = $IsRunning; Facts = $Facts; Extra = $Extra; Verdict = $verdict })
     }
 
     foreach ($e in @(Get-ArpEntry -AllUsers)) {
@@ -413,10 +445,20 @@ function Find-RemoteAccessHit {
         if ($loc.Length -gt 3) {
             foreach ($rp in @($running.Keys)) { if ($rp.StartsWith($loc.ToLowerInvariant() + '\')) { $isRunning = $true; break } }
         }
-        & $add $m 'Installed' 'Uninstall entry' ([string](Get-RaProp $e 'KeyPath')) (ConvertTo-RaDate ([string](Get-RaProp $e 'InstallDate'))) $isRunning $null @{
+        # Judge the entry by its uninstaller or icon program; fall back to the install folder when none can be read.
+        $proof = ''; $efacts = $null
+        foreach ($cmd in @([string](Get-RaProp $e 'UninstallString'), [string](Get-RaProp $e 'QuietUninstallString'), [string](Get-RaProp $e 'DisplayIcon'))) {
+            $ex = (Split-RaCommandLine -CommandLine ($cmd -replace ',\s*-?\d+\s*$', '')).Exe
+            if (-not $ex -or $ex -notmatch '(?i)\.exe$' -or $ex -match '(?i)\\msiexec\.exe$') { continue }
+            if (-not $proof) { $proof = $ex }
+            $f = & $factsFor $ex
+            if ($f -and [string]$f.SignatureStatus -and [string]$f.SignatureStatus -ne 'Unknown') { $efacts = $f; $proof = $ex; break }
+        }
+        if ($loc -and (-not $efacts) -and -not (Test-RaUnderTrustRoot $proof $trustRoots)) { $proof = $loc + '\x' }
+        & $add $m 'Installed' 'Uninstall entry' ([string](Get-RaProp $e 'KeyPath')) (ConvertTo-RaDate ([string](Get-RaProp $e 'InstallDate'))) $isRunning $efacts @{
             DisplayName = [string]$e.DisplayName; UninstallString = [string](Get-RaProp $e 'UninstallString')
             QuietUninstallString = [string](Get-RaProp $e 'QuietUninstallString'); Scope = [string](Get-RaProp $e 'Scope'); InstallLocation = $loc
-        }
+        } $proof
     }
     foreach ($s in @(Get-RaService)) {
         $facts = & $factsFor ([string]$s.Path)
@@ -453,6 +495,16 @@ function Find-RemoteAccessHit {
         $created = ''
         if ($f.Created -is [datetime]) { $created = $f.Created.ToString('yyyy-MM-dd') }
         & $add $m 'Portable' 'File in a user folder' ([string]$f.Path) $created ($running.ContainsKey(([string]$f.Path).ToLowerInvariant())) $facts @{ Size = [long]$f.Length }
+    }
+    $provenTools = @{}
+    foreach ($r in $recs) { if ($r.Verdict -eq 'Proven' -and [bool]$r.Match.Tool.Trusted) { $provenTools[[string]$r.Match.Tool.Id] = $true } }
+    foreach ($r in $recs) {
+        $verdict = $r.Verdict
+        if ($verdict -eq 'Unproven') {
+            $verdict = 'Lookalike'
+            if ($provenTools.ContainsKey([string]$r.Match.Tool.Id) -and @('Installed', 'Service', 'Process') -contains $r.Kind) { $verdict = 'Proven' }
+        }
+        $hits.Add((New-RaHit -Match $r.Match -Kind $r.Kind -Source $r.Source -Path $r.Path -InstallDate $r.Date -Running $r.Running -Facts $r.Facts -Extra $r.Extra -Verdict $verdict))
     }
     $hits.ToArray()
 }

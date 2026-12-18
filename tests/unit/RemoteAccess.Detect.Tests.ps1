@@ -73,6 +73,8 @@ Describe 'Find-RemoteAccessHit and Get-RemoteAccessTool' {
         $dir = Join-Path $script:pf86 'Kaseya\ABC123'
         $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = '20250101'; InstallLocation = $dir; UninstallString = "$dir\KASetup.exe"; QuietUninstallString = ''; KeyPath = 'HKLM\x'; Scope = 'Machine32' })
         $script:proc = @([pscustomobject]@{ Id = 5; Name = 'AgentMon.exe'; Path = "$dir\AgentMon.exe" })
+        $script:facts["$dir\AgentMon.exe"] = [pscustomobject]@{ Signer = 'Kaseya Limited'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' }
+        $script:facts["$dir\KASetup.exe"] = [pscustomobject]@{ Signer = 'Kaseya Limited'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' }
         $tools = @(Get-RemoteAccessTool -Catalog $script:cat)
         $tools.Count | Should -Be 1
         $tools[0].Id | Should -Be 'kaseya'
@@ -98,6 +100,52 @@ Describe 'Find-RemoteAccessHit and Get-RemoteAccessTool' {
         $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
         $t.Id | Should -Be 'kaseya-lookalike'
         $t.Trusted | Should -BeFalse
+    }
+    It 'never trusts a Kaseya-named file by path when its signature can be read' {
+        $pd = Join-Path $env:ProgramData 'Kaseya\AgentMon.exe'
+        $script:proc = @([pscustomobject]@{ Id = 9; Name = 'AgentMon.exe'; Path = $pd })
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya-lookalike'
+        $t.Trusted | Should -BeFalse
+        $q = Join-Path $script:pf86 'Kaseya\AgentMon.exe'
+        $script:proc = @([pscustomobject]@{ Id = 9; Name = 'AgentMon.exe'; Path = $q })
+        $script:facts[$q] = [pscustomobject]@{ Signer = 'Somebody Else Ltd'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' }
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya-lookalike'
+    }
+    It 'accepts the Kaseya install folder as proof only when the file cannot be read' {
+        $q = Join-Path $script:pf86 'Kaseya\AgentMon.exe'
+        $script:proc = @([pscustomobject]@{ Id = 9; Name = 'AgentMon.exe'; Path = $q })
+        $script:facts[$q] = [pscustomobject]@{ Signer = ''; SignatureStatus = 'Unknown'; Product = ''; OriginalName = '' }
+        @(Get-RemoteAccessTool -Catalog $script:cat)[0].Id | Should -Be 'kaseya'
+        $tricky = Join-Path $script:pf86 '..\Users\Public\AgentMon.exe'
+        $script:proc = @([pscustomobject]@{ Id = 9; Name = 'AgentMon.exe'; Path = $tricky })
+        $script:facts[$tricky] = [pscustomobject]@{ Signer = ''; SignatureStatus = 'Unknown'; Product = ''; OriginalName = '' }
+        @(Get-RemoteAccessTool -Catalog $script:cat)[0].Id | Should -Be 'kaseya-lookalike'
+        (InModuleScope RemoteAccess -Parameters @{ p = $tricky; r = $script:pf86 } { param($p, $r) Test-RaUnderTrustRoot $p @($r) }) | Should -BeFalse
+    }
+    It 'trusts a Kaseya uninstall entry with no install folder when its uninstaller is signed' {
+        $x = Join-Path $script:pf86 'Kaseya\X\KASetup.exe'
+        $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = ''; InstallLocation = ''; UninstallString = "`"$x`" /remove"; QuietUninstallString = ''; DisplayIcon = ''; KeyPath = 'HKLM\x'; Scope = 'Machine32' })
+        $script:facts[$x] = [pscustomobject]@{ Signer = 'Kaseya Limited'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' }
+        $t = @(Get-RemoteAccessTool -Catalog $script:cat)[0]
+        $t.Id | Should -Be 'kaseya'
+        $t.Trusted | Should -BeTrue
+    }
+    It 'lets a proven Kaseya service vouch for an unprovable entry and a process with no path' {
+        $x = Join-Path $script:pf86 'Kaseya\X\AgentMon.exe'
+        $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = ''; InstallLocation = ''; UninstallString = ''; QuietUninstallString = ''; KeyPath = 'HKLM\x'; Scope = 'Machine32' })
+        $script:svc = @([pscustomobject]@{ Name = 'Kaseya Agent'; DisplayName = 'Kaseya Agent'; State = 'Running'; StartMode = 'Auto'; Path = $x })
+        $script:proc = @([pscustomobject]@{ Id = 3; Name = 'AgentMon.exe'; Path = '' })
+        $script:facts[$x] = [pscustomobject]@{ Signer = 'Kaseya Limited'; SignatureStatus = 'Valid'; Product = ''; OriginalName = '' }
+        $tools = @(Get-RemoteAccessTool -Catalog $script:cat)
+        $tools.Count | Should -Be 1
+        $tools[0].Id | Should -Be 'kaseya'
+        @($tools[0].Hits).Count | Should -Be 3
+    }
+    It 'keeps an unprovable Kaseya entry a look-alike when nothing else proves it' {
+        $script:arp = @([pscustomobject]@{ DisplayName = 'Kaseya Agent'; Publisher = 'Kaseya'; InstallDate = ''; InstallLocation = ''; UninstallString = ''; QuietUninstallString = ''; KeyPath = 'HKLM\x'; Scope = 'Machine32' })
+        @(Get-RemoteAccessTool -Catalog $script:cat)[0].Id | Should -Be 'kaseya-lookalike'
     }
     It 'finds a scheduled task and a startup entry, and ignores Microsoft tasks' {
         $script:task = @(
@@ -143,9 +191,35 @@ Describe 'Get-RaPortableCandidate' {
         $names = @(Get-RaPortableCandidate -Roots @($script:root) | ForEach-Object { $_.Name } | Sort-Object)
         $names | Should -Be @('a.exe', 'c.exe')
     }
+    It 'skips cloud-only placeholder files' {
+        $cloud = Join-Path $script:root 'cloud.exe'
+        Set-Content -LiteralPath $cloud -Value 'x'
+        [IO.File]::SetAttributes($cloud, [IO.File]::GetAttributes($cloud) -bor [IO.FileAttributes]::Offline)
+        $names = @(Get-RaPortableCandidate -Roots @($script:root) | ForEach-Object { $_.Name })
+        $names | Should -Not -Contain 'cloud.exe'
+        $names | Should -Contain 'a.exe'
+        [IO.File]::SetAttributes($cloud, [IO.FileAttributes]::Normal)
+        Remove-Item -LiteralPath $cloud -Force
+    }
+    It 'skips recall-on-open and recall-on-data-access placeholders' {
+        foreach ($attr in 0x40000, 0x400000) {
+            Mock Get-ChildItem -ModuleName RemoteAccess -ParameterFilter { $File } {
+                [pscustomobject]@{ FullName = 'C:\x\p.exe'; Name = 'p.exe'; Length = 10; Attributes = [int]$attr; CreationTime = Get-Date; LastWriteTime = Get-Date }
+            }
+            Mock Get-ChildItem -ModuleName RemoteAccess -ParameterFilter { $Directory } { }
+            @(Get-RaPortableCandidate -Roots @('C:\x')).Count | Should -Be 0
+        }
+    }
     It 'stops at the total cap and skips files over the size cap' {
         @(Get-RaPortableCandidate -Roots @($script:root) -MaxTotal 1).Count | Should -Be 1
         @(Get-RaPortableCandidate -Roots @($script:root) -MaxBytes 1).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-RaService' {
+    It 'takes the program from a quoted image path with arguments' {
+        Mock Get-CimInstance -ModuleName RemoteAccess { [pscustomobject]@{ Name = 'Kaseya Agent'; DisplayName = 'Kaseya Agent'; State = 'Running'; StartMode = 'Auto'; PathName = '"C:\Program Files (x86)\Kaseya\X\AgentMon.exe" -s -d' } }
+        (Get-RaService).Path | Should -Be 'C:\Program Files (x86)\Kaseya\X\AgentMon.exe'
     }
 }
 
