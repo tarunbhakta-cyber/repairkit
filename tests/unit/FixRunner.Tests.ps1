@@ -184,6 +184,34 @@ Describe 'Invoke-Fix' {
         $r.Status | Should -Be 'Failed'
         $r.Message | Should -Be 'still broken'
     }
+    It 'records a step that returns Declined, skips Verify for it and goes on' {
+        $script:verifies = 0
+        $fix = New-Fix -Steps @(
+            @{ Name = 'ask'; Run = { $script:ran.Add('ask'); @{ Declined = $true; Detail = 'Nothing was chosen.' } } },
+            @{ Name = 'next'; Run = { $script:ran.Add('next') } }
+        ) -Verify { $script:verifies++; @{ Passed = $true; Detail = 'ok' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Steps[0].Status | Should -Be 'Declined'
+        $r.Steps[0].Detail | Should -Be 'Nothing was chosen.'
+        @($script:ran) | Should -Be @('ask', 'next')
+        $script:verifies | Should -Be 1
+        $r.Status | Should -Be 'Fixed'
+        @($script:logs | Where-Object { $_.status -eq 'Declined' -and $_.step -eq 'ask' }).Count | Should -Be 1
+    }
+    It 'finishes Skipped when the only step that ran returned Declined' {
+        $fix = New-Fix -Steps @(@{ Name = 'ask'; Run = { @{ Declined = $true; NeedsReboot = $true } } }) -Verify { @{ Passed = $false; Detail = 'no' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Status | Should -Be 'Skipped'
+        $r.Message | Should -Be 'Not approved by technician.'
+        $r.Steps[0].Detail | Should -Be 'Not approved by technician.'
+        $r.NextStep | Should -Be 0
+    }
+    It 'treats Declined = $false as a normal completed step' {
+        $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { @{ Declined = $false } } }) -Verify { @{ Passed = $true; Detail = 'ok' } }
+        $r = Invoke-Fix -Fix $fix -Context (New-Ctx)
+        $r.Steps[0].Status | Should -Be 'Completed'
+        $r.Status | Should -Be 'Fixed'
+    }
     It 'copies the last Verify Report to the result as ReportNote' {
         $fix = New-Fix -Steps @(@{ Name = 'a'; Run = { } }) -Verify { @{ Passed = $false; Detail = 'd'; Report = 'Two updates could not be installed.' } }
         $r = Invoke-Fix -Fix $fix -Context (New-Ctx)

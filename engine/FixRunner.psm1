@@ -184,6 +184,15 @@ function Invoke-Fix {
             & $record (New-StepRecord $name 'Failed' $err $false $sec) @{ fix = $Fix.Id; step = $name; status = 'Failed'; detail = $err; rolledBack = $false; seconds = $sec }
             continue
         }
+        # A step that asked the technician inside its Run and got no approval made no change: record it like a declined Confirm.
+        $declinedOut = $null
+        foreach ($o in $out) { if ($o -is [hashtable] -and $o['Declined'] -is [bool] -and $o['Declined']) { $declinedOut = $o } }
+        if ($null -ne $declinedOut) {
+            $detail = 'Not approved by technician.'
+            if ($declinedOut.ContainsKey('Detail') -and $null -ne $declinedOut['Detail'] -and ([string]$declinedOut['Detail']).Trim()) { $detail = ([string]$declinedOut['Detail']).Trim() }
+            & $record (New-StepRecord $name 'Declined' $detail $false $sw.Elapsed.TotalSeconds) @{ fix = $Fix.Id; step = $name; status = 'Declined'; detail = $detail }
+            continue
+        }
         & $record (New-StepRecord $name 'Completed' '' $false $sw.Elapsed.TotalSeconds) @{ fix = $Fix.Id; step = $name; status = 'Completed'; seconds = $sw.Elapsed.TotalSeconds }
 
         $needsReboot = $false
