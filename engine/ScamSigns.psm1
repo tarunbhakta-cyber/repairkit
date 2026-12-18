@@ -812,4 +812,288 @@ function Invoke-ScamScan {
     }
 }
 
-Export-ModuleMember -Function Test-ScamPhone, Test-ScamLocalAdsiPath, Find-ScamSupportSnippet, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, Invoke-ScamScan
+# ---- ScamCheck actions (change the PC; each one ticked on its own) ----
+
+function Get-ScamSnapshotItem {
+    [CmdletBinding()]
+    param()
+    $items = @(
+        @{ Type = 'Registry'; Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'; Value = 'fDenyTSConnections' },
+        @{ Type = 'Registry'; Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance'; Value = 'fAllowToGetHelp' }
+    )
+    foreach ($sid in @(Get-LoadedUserSid)) {
+        $k = "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        $items += @{ Type = 'Registry'; Path = $k; Value = 'ProxyEnable' }
+        $items += @{ Type = 'Registry'; Path = $k; Value = 'AutoConfigURL' }
+    }
+    $items += @{ Type = 'File'; Path = (Get-ScamHostsPath) }
+    $items
+}
+
+function Read-ScamCheckState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SessionDirectory)
+    $st = @{ asked = $false; unattended = $false; items = @{} }
+    $p = Join-Path $SessionDirectory 'scam-check.json'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $st }
+    $doc = $null
+    try { $doc = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $st }
+    if ($null -eq $doc) { return $st }
+    $st.asked = [bool](Get-ScamProp $doc 'asked')
+    $st.unattended = [bool](Get-ScamProp $doc 'unattended')
+    $items = Get-ScamProp $doc 'items'
+    if ($items) {
+        foreach ($q in $items.PSObject.Properties) {
+            $rec = @{}
+            foreach ($f in 'rule', 'title', 'action', 'decision', 'outcome', 'text', 'doneText', 'reportText') { $rec[$f] = [string](Get-ScamProp $q.Value $f) }
+            $st.items[$q.Name] = $rec
+        }
+    }
+    $st
+}
+
+function Save-ScamCheckState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][hashtable]$State)
+    $doc = [ordered]@{ asked = [bool]$State.asked; unattended = [bool]$State.unattended; items = $State.items }
+    $p = Join-Path $SessionDirectory 'scam-check.json'
+    [IO.File]::WriteAllText("$p.tmp", (ConvertTo-Json -InputObject $doc -Depth 6), (New-Object Text.UTF8Encoding $false))
+    try { Move-Item -LiteralPath "$p.tmp" -Destination $p -Force -ErrorAction Stop }
+    catch {
+        try { [IO.File]::Delete("$p.tmp") } catch { $null = $_ }
+        throw
+    }
+}
+
+function Get-ScamActionQuestion {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Sign)
+    $what = switch ([string]$Sign.Action) {
+        'DisableAccount' { 'Disable this account (it is not deleted and can be turned back on)' }
+        'DisableRdp' { 'Turn off Remote Desktop' }
+        'DisableRemoteAssistance' { 'Turn off Remote Assistance' }
+        'RemoveProxy' { 'Turn off this proxy setting' }
+        'RemoveHostsEntry' { 'Comment out this hosts-file line' }
+        'QuarantineFile' { 'Move this file to quarantine (it is not deleted)' }
+        'RemoveFirewallRule' { 'Remove this firewall rule (its settings are saved first)' }
+        default { "Apply $($Sign.Action)" }
+    }
+    "$($Sign.Title). $($Sign.Evidence) ${what}?"
+}
+
+# Read-only: the SID of the account running the kit (separate so tests never read the real one).
+function Get-ScamCurrentSid {
+    [CmdletBinding()]
+    param()
+    [string][Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+# Ruling 32, enforced again right before acting (the live Administrators group is re-read): throws when the account must not be disabled.
+function Assert-ScamAccountDisableSafe {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Sid)
+    if ($Sid -match '-500$') { throw 'Not disabled: this is the built-in Administrator account.' }
+    if ($Sid -eq (Get-ScamCurrentSid)) { throw 'Not disabled: this is the account running this check.' }
+    $iu = Get-InteractiveUser
+    if ($iu -and $iu.PSObject.Properties['Sid'] -and $iu.Sid -and [string]$iu.Sid -eq $Sid) { throw 'Not disabled: this is the signed-in user.' }
+    $enabled = $null
+    try { $enabled = @(@(Get-ScamAdminData) | Where-Object { $_ -and $_.Enabled }) }
+    catch { throw "Not disabled: the Administrators group could not be checked ($($_.Exception.Message))." }
+    if (@($enabled | Where-Object { [string]$_.Sid -eq $Sid }).Count -eq 0) { throw 'Not disabled: the account is not an enabled administrator any more.' }
+    if ($enabled.Count -le 1) { throw 'Not disabled: this is the only enabled administrator.' }
+}
+
+# Ruling 30: every exact occurrence of the line is kept, commented out, in the file's own encoding and line endings.
+# The file is backed up to the session quarantine first and replaced atomically (tmp + move).
+function Disable-ScamHostsLine {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Line, [string]$SessionDirectory = '')
+    $fi = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($fi.Length -gt 2097152) { throw 'The hosts file is too large to edit safely.' }
+    $sr = New-Object IO.StreamReader($Path, [Text.Encoding]::Default, $true)
+    $text = ''
+    $enc = $null
+    try { $text = $sr.ReadToEnd(); $enc = $sr.CurrentEncoding } finally { $sr.Dispose() }
+    $stamp = (Get-Date).ToString('yyyy-MM-dd')
+    $changed = 0
+    $sb = New-Object Text.StringBuilder
+    foreach ($seg in [regex]::Split($text, '(\r\n|\n|\r)')) {
+        if ($seg -match '^(\r\n|\n|\r)$') { [void]$sb.Append($seg); continue }
+        if ($seg.Trim() -eq $Line) { $changed++; [void]$sb.Append("# Disabled $stamp (possible scam redirect): $($seg.Trim())") }
+        else { [void]$sb.Append($seg) }
+    }
+    if ($changed -eq 0) { throw "The hosts entry was not found (it may have changed): $Line" }
+    if ($SessionDirectory) {
+        $q = Join-Path $SessionDirectory 'quarantine'
+        New-Item -ItemType Directory -Path $q -Force | Out-Null
+        Copy-Item -LiteralPath $Path -Destination (Join-Path $q ('hosts-{0}.bak' -f (Get-Date).ToString('yyyyMMddHHmmssfff'))) -ErrorAction Stop
+    }
+    $bytes = @($enc.GetPreamble()) + @($enc.GetBytes($sb.ToString()))
+    $tmp = "$Path.tmp"
+    [IO.File]::WriteAllBytes($tmp, [byte[]]$bytes)
+    try { Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop }
+    catch {
+        try { [IO.File]::Delete($tmp) } catch { $null = $_ }
+        throw
+    }
+}
+
+# Read-only: the rule's settings, as saved before removal. Separate so tests never need the CIM-typed filter cmdlets.
+function Get-ScamFirewallRuleDetail {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Name)
+    $rule = Get-NetFirewallRule -Name $Name -ErrorAction Stop
+    $prog = ''
+    try { $prog = [string](@($rule | Get-NetFirewallApplicationFilter -ErrorAction Stop)[0].Program) } catch { $prog = '' }
+    $ports = ''
+    $remPorts = ''
+    $proto = ''
+    $remAddr = ''
+    try {
+        $pf = @($rule | Get-NetFirewallPortFilter -ErrorAction Stop)[0]
+        $ports = (@($pf.LocalPort) -join ','); $remPorts = (@($pf.RemotePort) -join ','); $proto = [string]$pf.Protocol
+    } catch { $null = $_ }
+    try { $remAddr = (@(@($rule | Get-NetFirewallAddressFilter -ErrorAction Stop)[0].RemoteAddress) -join ',') } catch { $remAddr = '' }
+    [pscustomobject]@{
+        Name = [string]$Name; DisplayName = [string]$rule.DisplayName; Direction = [string]$rule.Direction; Action = [string]$rule.Action; Profile = [string]$rule.Profile
+        Enabled = [string](Get-ScamProp $rule 'Enabled'); Group = [string](Get-ScamProp $rule 'Group'); Description = [string](Get-ScamProp $rule 'Description')
+        Program = $prog; Protocol = $proto; LocalPorts = $ports; RemotePorts = $remPorts; RemoteAddress = $remAddr
+    }
+}
+
+# Ruling 31: the rule's settings are saved before it is removed, so it can be re-created by hand. Only the exact named rule.
+function Remove-ScamFirewallRule {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$SessionDirectory)
+    if ($Name -match '[\*\?\[\]]') { throw "Not removed: the rule name contains a wildcard character ($Name)." }
+    $rule = Get-ScamFirewallRuleDetail -Name $Name
+    if ([string]$rule.Name -ne $Name) { throw "Not removed: the rule found is not the one named $Name." }
+    $dir = Join-Path $SessionDirectory 'quarantine'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $file = Join-Path $dir 'firewall-rules.json'
+    $list = @()
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        try { $list = @([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json | ForEach-Object { $_ }) } catch { $list = @() }
+    }
+    $rec = [ordered]@{ name = $Name; removedAt = (Get-Date).ToString('o') }
+    foreach ($pr in $rule.PSObject.Properties) {
+        if ($pr.Name -eq 'Name') { continue }
+        $rec[($pr.Name.Substring(0, 1).ToLowerInvariant() + $pr.Name.Substring(1))] = $pr.Value
+    }
+    $list += [pscustomobject]$rec
+    [IO.File]::WriteAllText("$file.tmp", (ConvertTo-Json -InputObject @($list) -Depth 4), (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath "$file.tmp" -Destination $file -Force -ErrorAction Stop
+    Remove-NetFirewallRule -Name $Name -ErrorAction Stop
+}
+
+function Invoke-ScamAction {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Sign, [Parameter(Mandatory)][string]$SessionDirectory)
+    $target = [string]$Sign.Target
+    switch ([string]$Sign.Action) {
+        'DisableAccount' {
+            Assert-ScamAccountDisableSafe -Sid $target
+            Disable-LocalUser -SID $target -ErrorAction Stop
+        }
+        'DisableRdp' {
+            $d = Get-ScamRemoteSettingData
+            if ($null -ne $d.DenyTsPolicy) { throw 'Not changed: a policy controls Remote Desktop. Review the policy by hand.' }
+            New-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        }
+        'DisableRemoteAssistance' {
+            $d = Get-ScamRemoteSettingData
+            if ($null -ne $d.AllowHelpPolicy) { throw 'Not changed: a policy controls Remote Assistance. Review the policy by hand.' }
+            New-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' -Name 'fAllowToGetHelp' -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        }
+        'RemoveProxy' {
+            if ($target -notmatch '(?i)^Registry::HKEY_USERS\\S-1-(5-21|12-1)-[\d-]+\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings$') { throw "Not changed: not a user Internet Settings key ($target)." }
+            New-ItemProperty -LiteralPath $target -Name 'ProxyEnable' -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+            $p = Get-ItemProperty -LiteralPath $target -Name 'AutoConfigURL' -ErrorAction SilentlyContinue
+            if ($p -and $p.PSObject.Properties['AutoConfigURL']) { Remove-ItemProperty -LiteralPath $target -Name 'AutoConfigURL' -ErrorAction Stop }
+        }
+        'RemoveHostsEntry' { Disable-ScamHostsLine -Path (Get-ScamHostsPath) -Line $target -SessionDirectory $SessionDirectory }
+        'QuarantineFile' { $null = Move-ItemToQuarantine -SessionDirectory $SessionDirectory -Path $target -Reason 'Possible fake support file' }
+        'RemoveFirewallRule' { Remove-ScamFirewallRule -Name $target -SessionDirectory $SessionDirectory }
+        default { throw "Unknown action '$($Sign.Action)'" }
+    }
+}
+
+function Invoke-ScamSignAction {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Catalog, [Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][scriptblock]$Confirm,
+        [switch]$Unattended, [int]$Days = 30
+    )
+    $state = Read-ScamCheckState -SessionDirectory $SessionDirectory
+    $state.asked = $true
+    $state.unattended = [bool]$Unattended
+    # Changes approved in an earlier round stay on record (Verify checks them again).
+    $kept = @{}
+    foreach ($k in $state.items.Keys) { if ($state.items[$k].decision -eq 'approved') { $kept[$k] = $state.items[$k] } }
+    $state.items = $kept
+    $actionable = 0
+    $approved = 0
+    foreach ($s in @(Get-ScamSign -Catalog $Catalog -Days $Days)) {
+        $action = [string](Get-ScamProp $s 'Action')
+        $rec = @{ rule = [string]$s.Rule; title = [string]$s.Title; action = $action; decision = 'report'; outcome = 'ReportOnly'; text = ''; doneText = [string]$s.DoneText; reportText = [string]$s.ReportText }
+        # Report-only signs (no action) are never offered.
+        if ($action) {
+            $actionable++
+            if ($Unattended) {
+                $rec.decision = 'not-asked'; $rec.outcome = 'Kept'
+            } else {
+                $ok = $false
+                try { $ok = [bool](& $Confirm (Get-ScamActionQuestion -Sign $s)) } catch { $ok = $false }
+                if ($ok) {
+                    $approved++
+                    $rec.decision = 'approved'
+                    try { Invoke-ScamAction -Sign $s -SessionDirectory $SessionDirectory; $rec.outcome = 'Done' }
+                    catch { $rec.outcome = 'Failed'; $rec.text = $_.Exception.Message }
+                } else {
+                    $rec.decision = 'declined'; $rec.outcome = 'Kept'
+                }
+            }
+        }
+        $state.items[[string]$s.Key] = $rec
+        Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state
+    }
+    Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state
+    if ($actionable -gt 0 -and $approved -eq 0) { return @{ Declined = $true; Detail = 'No change was chosen.' } }
+    @{ Done = $approved }
+}
+
+function Test-ScamSignsResolved {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Catalog, [Parameter(Mandatory)][string]$SessionDirectory, [int]$Days = 30)
+    $state = Read-ScamCheckState -SessionDirectory $SessionDirectory
+    if (-not $state.asked) { return @{ Passed = $false; Detail = 'Scam signs have not been reviewed yet.'; Report = '' } }
+    $now = @{}
+    foreach ($s in @(Get-ScamSign -Catalog $Catalog -Days $Days)) { $now[[string]$s.Key] = $true }
+    $keys = @($state.items.Keys | Sort-Object)
+    $approved = @($keys | Where-Object { $state.items[$_].decision -eq 'approved' })
+    $failed = @()
+    foreach ($k in $approved) {
+        if ($now.ContainsKey($k)) {
+            $failed += $k
+            $state.items[$k].outcome = 'Failed'
+            if (-not $state.items[$k].text) { $state.items[$k].text = 'still present after the change' }
+        } else {
+            $state.items[$k].outcome = 'Done'
+        }
+    }
+    Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state
+    $actionable = @($keys | Where-Object { $state.items[$_].action })
+    $left = @($actionable | Where-Object { @('declined', 'not-asked') -contains $state.items[$_].decision })
+    $review = @($keys | Where-Object { -not $state.items[$_].action } | ForEach-Object { $state.items[$_].title })
+    $parts = @()
+    if ($approved.Count -gt 0) { $parts += "Undid $($approved.Count - $failed.Count) of $($approved.Count) chosen change(s)." }
+    elseif ($actionable.Count -eq 0) { $parts += 'Nothing to change.' }
+    if ($failed.Count -gt 0) { $parts += "Not undone: $(@($failed | ForEach-Object { "$($state.items[$_].title) ($($state.items[$_].text))" }) -join '; ')." }
+    if ($left.Count -gt 0) { $parts += "Left as is: $(@($left | ForEach-Object { $state.items[$_].title }) -join '; ')." }
+    if ($review.Count -gt 0) { $parts += "To review: $($review -join '; ')." }
+    $report = ''
+    if ($failed.Count -gt 0) { $report = 'Some settings left by the scam could not be undone. Further service is recommended.' }
+    @{ Passed = ($failed.Count -eq 0) -and ($approved.Count -gt 0 -or $actionable.Count -eq 0); Detail = ($parts -join ' '); Report = $report }
+}
+
+Export-ModuleMember -Function Test-ScamPhone, Test-ScamLocalAdsiPath, Find-ScamSupportSnippet, Get-ScamAdminData, Get-ScamAccountEventData, Get-ScamRemoteSettingData, Get-ScamFirewallData, Get-ScamBitLockerData, Get-ScamLegalNoticeData, Get-ScamSupportFileData, Get-ScamBrowserPolicyData, Get-ScamHostsPath, Get-ScamHostsData, Get-ScamProxyData, Get-ScamQuickAssistData, Get-ScamMakerName, Get-ScamRecentAdmin, Get-ScamRemoteSetting, Get-ScamFirewallRule, Get-ScamBitLocker, Get-ScamLegalNotice, Get-ScamSupportFile, Get-ScamBrowserPolicy, Get-ScamHostsEntry, Get-ScamProxy, Get-ScamRecentInstall, Get-ScamQuickAssist, Get-ScamSign, Format-ScamBanner, Invoke-ScamScan, Get-ScamSnapshotItem, Read-ScamCheckState, Save-ScamCheckState, Get-ScamActionQuestion, Get-ScamCurrentSid, Assert-ScamAccountDisableSafe, Disable-ScamHostsLine, Get-ScamFirewallRuleDetail, Remove-ScamFirewallRule, Invoke-ScamAction, Invoke-ScamSignAction, Test-ScamSignsResolved
