@@ -266,7 +266,9 @@ function Get-RaProcess {
         try { $path = [string]$p.Path } catch { $path = '' }
         $name = "$($p.ProcessName).exe"
         if ($path) { $name = Split-Path -Leaf $path }
-        [pscustomobject]@{ Id = [int]$p.Id; Name = $name; Path = $path }
+        $start = ''
+        try { $start = $p.StartTime.ToUniversalTime().ToString('o') } catch { $start = '' }
+        [pscustomobject]@{ Id = [int]$p.Id; Name = $name; Path = $path; StartTime = $start }
     }
 }
 
@@ -481,7 +483,7 @@ function Find-RemoteAccessHit {
         if (-not $m) { continue }
         $kind = 'Process'
         if ($path -and -not (Test-RaUnder $path (@($installRoots) + @($sysRoot)))) { $kind = 'Portable' }
-        & $add $m $kind 'Running process' $path '' $true $facts @{ ProcessId = [int]$p.Id }
+        & $add $m $kind 'Running process' $path '' $true $facts @{ ProcessId = [int]$p.Id; ProcessStart = [string](Get-RaProp $p 'StartTime') }
     }
     foreach ($t in @(Get-RaScheduledTask)) {
         if ([string]$t.TaskPath -like '\Microsoft\*') { continue }
@@ -547,6 +549,7 @@ function Get-RemoteAccessTool {
             Entries = @($g | Where-Object { $_.Kind -eq 'Installed' })
             Services = @(@($g | Where-Object { $_.Kind -eq 'Service' } | ForEach-Object { [string]$_.ServiceName }) | Select-Object -Unique)
             ProcessIds = @(@($g | Where-Object { $_.PSObject.Properties['ProcessId'] } | ForEach-Object { [int]$_.ProcessId }) | Select-Object -Unique)
+            ProcessInfo = @($g | Where-Object { $_.PSObject.Properties['ProcessId'] } | ForEach-Object { @{ Id = [int]$_.ProcessId; Path = [string]$_.Path; Start = [string]$_.ProcessStart } })
             PortableFiles = @(@($g | Where-Object { $_.Kind -eq 'Portable' -and $_.Path } | ForEach-Object { [string]$_.Path }) | Select-Object -Unique)
             Evidence = $evidence
             Hits = $g
@@ -596,10 +599,13 @@ function Save-RemoteAccessState {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][hashtable]$State)
     $doc = [ordered]@{ asked = [bool]$State.asked; unattended = [bool]$State.unattended; tools = $State.tools }
-    [IO.File]::WriteAllText((Join-Path $SessionDirectory 'remote-access.json'), (ConvertTo-Json -InputObject $doc -Depth 6), (New-Object Text.UTF8Encoding $false))
+    $p = Join-Path $SessionDirectory 'remote-access.json'
+    [IO.File]::WriteAllText("$p.tmp", (ConvertTo-Json -InputObject $doc -Depth 6), (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath "$p.tmp" -Destination $p -Force
 }
 
 # Never deletes: the file is moved (renamed so it cannot be started) and recorded with its hash.
+# A manifest problem never undoes the move: the result carries manifestError instead.
 function Move-ItemToQuarantine {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][string]$Path, [string]$Reason = '')
@@ -613,12 +619,22 @@ function Move-ItemToQuarantine {
     Move-Item -LiteralPath $item.FullName -Destination $dest -ErrorAction Stop
     $entry = [pscustomobject]([ordered]@{ original = $item.FullName; quarantined = $dest; sha256 = $hash; size = [long]$item.Length; reason = $Reason; movedAt = (Get-Date).ToString('o') })
     $manifest = Join-Path $dir 'manifest.json'
-    $list = @()
-    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
-        try { $list = @([IO.File]::ReadAllText($manifest, [Text.Encoding]::UTF8) | ConvertFrom-Json | ForEach-Object { $_ }) } catch { $list = @() }
-    }
-    $list += $entry
-    [IO.File]::WriteAllText($manifest, (ConvertTo-Json -InputObject @($list) -Depth 4), (New-Object Text.UTF8Encoding $false))
+    $err = ''
+    try {
+        $list = @()
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            try { $list = @([IO.File]::ReadAllText($manifest, [Text.Encoding]::UTF8) | ConvertFrom-Json | ForEach-Object { $_ }) }
+            catch {
+                # Keep the unreadable manifest for the technician instead of discarding it.
+                Move-Item -LiteralPath $manifest -Destination (Join-Path $dir ('manifest.corrupt-{0}.json' -f (Get-Date).ToString('yyyyMMddHHmmss'))) -Force -ErrorAction Stop
+                $list = @()
+            }
+        }
+        $list += $entry
+        [IO.File]::WriteAllText("$manifest.tmp", (ConvertTo-Json -InputObject @($list) -Depth 4), (New-Object Text.UTF8Encoding $false))
+        Move-Item -LiteralPath "$manifest.tmp" -Destination $manifest -Force -ErrorAction Stop
+    } catch { $err = [string]$_.Exception.Message }
+    Add-Member -InputObject $entry -NotePropertyName manifestError -NotePropertyValue $err
     $entry
 }
 
@@ -629,35 +645,121 @@ function ConvertTo-RaArgumentList {
     }
 }
 
-# Ruling 6: MSI product code, then the entry's quiet string, then the catalog switch; otherwise none.
+# Uninstall strings come from the registry, which a standard user can write: never run interpreters.
+$script:RaBlockedUninstallers = @('cmd', 'powershell', 'powershell_ise', 'pwsh', 'wscript', 'cscript', 'mshta', 'rundll32', 'regsvr32', 'forfiles', 'explorer', 'conhost',
+    'bash', 'wsl', 'schtasks', 'sc', 'reg', 'certutil', 'bitsadmin', 'msiexec', 'wmic', 'msbuild', 'installutil', 'regasm', 'regsvcs', 'curl')
+
+function Test-RaUserWritable {
+    param([AllowEmptyString()][AllowNull()][string]$Path)
+    if (-not $Path) { return $false }
+    $roots = @()
+    if ($env:SystemDrive) { $roots += "$($env:SystemDrive)\Users" }
+    if ($env:ProgramData) { $roots += $env:ProgramData }
+    if (Test-RaUnder $Path $roots) { return $true }
+    $Path -match '(?i)\\Temp\\'
+}
+
+# Returns the normalized path of an uninstaller that may be run, or ''.
+function Resolve-RaUninstallerExe {
+    param([AllowEmptyString()][AllowNull()][string]$Exe, $Tool = $null)
+    if (-not $Exe -or $Exe -notmatch '^[A-Za-z]:\\' -or $Exe -notmatch '(?i)\.exe$') { return '' }
+    $full = ''
+    try { $full = [IO.Path]::GetFullPath($Exe) } catch { return '' }
+    if ($script:RaBlockedUninstallers -contains ([IO.Path]::GetFileNameWithoutExtension($full)).ToLowerInvariant()) { return '' }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return '' }
+    if (Test-RaUserWritable $full) {
+        $signers = @(@(Get-RaProp $Tool 'Signers') | Where-Object { $_ })
+        if ($signers.Count -eq 0) { return '' }
+        $f = Get-RaFileFacts -Path $full
+        if ([string](Get-RaProp $f 'SignatureStatus') -ne 'Valid') { return '' }
+        if (-not (Test-RaLike ([string](Get-RaProp $f 'Signer')) $signers)) { return '' }
+    }
+    $full
+}
+
+# Ruling 6 (hardened): MSI product code equal to the entry's key name, then the entry's quiet string,
+# then the catalog switch; every program must be a real absolute .exe that is safe to run. Otherwise none.
 function Get-RaUninstallCommand {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Entry, $Tool = $null)
     $quiet = [string](Get-RaProp $Entry 'QuietUninstallString')
     $plain = [string](Get-RaProp $Entry 'UninstallString')
-    $msi = [regex]::Match("$quiet $plain", '(?i)msiexec(?:\.exe)?"?\s+.*?/[xi]\s*"?(\{[0-9A-F-]{36}\})')
-    if ($msi.Success) {
-        return [pscustomobject]@{ FilePath = 'msiexec.exe'; Arguments = @('/x', $msi.Groups[1].Value, '/qn', '/norestart'); Source = 'msi' }
+    $key = [string](Get-RaProp $Entry 'KeyName')
+    if (-not $key) {
+        $kp = [string](Get-RaProp $Entry 'Path')
+        if (-not $kp) { $kp = [string](Get-RaProp $Entry 'KeyPath') }
+        $key = ($kp.TrimEnd('\') -split '\\')[-1]
+    }
+    foreach ($s in @($plain, $quiet)) {
+        $msi = [regex]::Match($s, '(?i)^\s*"?(?:[^"\s]*\\)?msiexec(?:\.exe)?"?\s+.*?/[xi]\s*"?(\{[0-9A-F-]{36}\})')
+        if ($msi.Success -and $key -and ($msi.Groups[1].Value -ieq $key)) {
+            return [pscustomobject]@{ FilePath = (Join-Path ([string]$env:SystemRoot) 'System32\msiexec.exe'); Arguments = @('/x', $msi.Groups[1].Value, '/qn', '/norestart'); Source = 'msi' }
+        }
     }
     if ($quiet.Trim()) {
         $s = Split-RaCommandLine -CommandLine $quiet
-        return [pscustomobject]@{ FilePath = $s.Exe; Arguments = @(ConvertTo-RaArgumentList $s.Rest); Source = 'quiet' }
+        $exe = Resolve-RaUninstallerExe -Exe $s.Exe -Tool $Tool
+        if ($exe) { return [pscustomobject]@{ FilePath = $exe; Arguments = @(ConvertTo-RaArgumentList $s.Rest); Source = 'quiet' } }
     }
     $silent = [string](Get-RaProp $Tool 'SilentArgs')
     if ($plain.Trim() -and $silent.Trim()) {
         $s = Split-RaCommandLine -CommandLine $plain
-        return [pscustomobject]@{ FilePath = $s.Exe; Arguments = @(ConvertTo-RaArgumentList $silent); Source = 'catalog' }
+        $exe = Resolve-RaUninstallerExe -Exe $s.Exe -Tool $Tool
+        if ($exe) { return [pscustomobject]@{ FilePath = $exe; Arguments = @(ConvertTo-RaArgumentList $silent); Source = 'catalog' } }
     }
     $null
 }
 
+# The program must still be the one that was detected: a reused process id is never stopped.
+function Test-RaProcessMatches {
+    param($Process, $Expected)
+    $expPath = [string](Get-RaProp $Expected 'Path')
+    $expStart = [string](Get-RaProp $Expected 'Start')
+    if (-not $expPath -and -not $expStart) { return $false }
+    if ($expPath) {
+        $path = ''
+        try { $path = [string](Get-RaProp $Process 'Path') } catch { $path = '' }
+        if ($path) { if ($path -ine $expPath) { return $false } }
+        else {
+            $name = ''
+            try { $name = [string](Get-RaProp $Process 'ProcessName') } catch { $name = '' }
+            $want = [IO.Path]::GetFileNameWithoutExtension($expPath)
+            if (-not $name -or $name -ine $want) { return $false }
+        }
+    }
+    if ($expStart) {
+        $cur = $null
+        try { $cur = Get-RaProp $Process 'StartTime' } catch { $cur = $null }
+        $exp = [datetime]::MinValue
+        if ($cur -is [datetime] -and [datetime]::TryParse($expStart, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$exp)) {
+            if ([math]::Abs(($cur.ToUniversalTime() - $exp.ToUniversalTime()).TotalSeconds) -gt 2) { return $false }
+        }
+    }
+    $true
+}
+
+# -Expected maps process id -> @{ Path; Start } from detection. An id without a record is not stopped.
+# Skipped ids and the reason are added to -Skipped (a List[string]) when given.
 function Stop-RaToolProcess {
     [CmdletBinding()]
-    param([AllowEmptyCollection()][int[]]$ProcessIds = @(), [int]$WaitMs = 10000, [int]$PollMs = 250)
-    foreach ($id in @($ProcessIds)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    param(
+        [AllowEmptyCollection()][int[]]$ProcessIds = @(), [hashtable]$Expected = @{}, $Skipped = $null,
+        [int]$WaitMs = 10000, [int]$PollMs = 250
+    )
+    $stopped = @()
+    foreach ($id in @($ProcessIds)) {
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        if (-not $Expected.ContainsKey($id) -or -not (Test-RaProcessMatches -Process $p -Expected $Expected[$id])) {
+            if ($null -ne $Skipped) { $Skipped.Add("Process id $id is no longer the detected program and was left running.") }
+            continue
+        }
+        Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+        $stopped += $id
+    }
     $deadline = (Get-Date).AddMilliseconds($WaitMs)
     while ($true) {
-        $left = @(@($ProcessIds) | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        $left = @(@($stopped) | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
         if ($left.Count -eq 0 -or (Get-Date) -ge $deadline) { return $left }
         Start-Sleep -Milliseconds $PollMs
     }
@@ -668,18 +770,72 @@ function Stop-RaToolProcess {
 function Stop-RaToolService {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Name, [int]$WaitMs = 30000, [int]$PollMs = 500)
-    if (-not (Get-Service -Name $Name -ErrorAction SilentlyContinue)) { return $true }
+    $pattern = [Management.Automation.WildcardPattern]::Escape($Name)
+    if (-not (Get-Service -Name $pattern -ErrorAction SilentlyContinue)) { return $true }
     $null = Invoke-Tool -FilePath 'sc.exe' -ArgumentList 'stop', $Name -TimeoutSec 60
     $deadline = (Get-Date).AddMilliseconds($WaitMs)
     $stopped = $false
     while ($true) {
-        $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        $s = Get-Service -Name $pattern -ErrorAction SilentlyContinue
         if (-not $s -or [string]$s.Status -eq 'Stopped') { $stopped = $true; break }
         if ((Get-Date) -ge $deadline) { break }
         Start-Sleep -Milliseconds $PollMs
     }
     $null = Invoke-Tool -FilePath 'sc.exe' -ArgumentList 'config', $Name, 'start=', 'disabled' -TimeoutSec 60
     $stopped
+}
+
+# Program files of a tool that has no trusted uninstaller, found in user-writable folders only.
+function Get-RaFallbackFile {
+    param($Entry, $CatTool)
+    $found = New-Object System.Collections.Generic.List[string]
+    $uninst = @()
+    foreach ($c in @([string](Get-RaProp $Entry 'QuietUninstallString'), [string](Get-RaProp $Entry 'UninstallString'))) {
+        if (-not $c.Trim()) { continue }
+        $x = (Split-RaCommandLine -CommandLine $c).Exe
+        if ($x -and $x -match '^[A-Za-z]:\\' -and $x -match '(?i)\.exe$') { $uninst += $x }
+    }
+    foreach ($x in $uninst) {
+        $full = ''
+        try { $full = [IO.Path]::GetFullPath($x) } catch { continue }
+        if ($script:RaBlockedUninstallers -contains ([IO.Path]::GetFileNameWithoutExtension($full)).ToLowerInvariant()) { continue }
+        if ((Test-RaUserWritable $full) -and (Test-Path -LiteralPath $full -PathType Leaf) -and -not $found.Contains($full)) { $found.Add($full) }
+    }
+    $loc = [string](Get-RaProp $Entry 'InstallLocation')
+    if ($loc -and (Test-RaUserWritable ($loc.TrimEnd('\') + '\x')) -and (Test-Path -LiteralPath $loc -PathType Container)) {
+        $patterns = @(@(Get-RaProp $CatTool 'Exes') | Where-Object { $_ })
+        foreach ($f in @(Get-ChildItem -LiteralPath $loc -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 50)) {
+            if ($patterns.Count -gt 0 -and (Test-RaLike ([string]$f.Name) $patterns) -and -not $found.Contains($f.FullName)) { $found.Add($f.FullName) }
+        }
+    }
+    $found.ToArray()
+}
+
+# What removal will do, decided once: shown in the Confirm text and executed by Remove-RemoteTool.
+function Get-RaRemovalPlan {
+    param([Parameter(Mandatory)]$Tool, [Parameter(Mandatory)]$Catalog)
+    $baseId = ([string]$Tool.Id) -replace '-lookalike$', ''
+    $catTool = @($Catalog.Tools | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
+    $steps = New-Object System.Collections.Generic.List[object]
+    $files = New-Object System.Collections.Generic.List[string]
+    foreach ($e in @($Tool.Entries)) {
+        $cmd = Get-RaUninstallCommand -Entry $e -Tool $catTool
+        $steps.Add([pscustomobject]@{ Label = [string](Get-RaProp $e 'DisplayName'); Command = $cmd })
+        if (-not $cmd) { foreach ($f in @(Get-RaFallbackFile -Entry $e -CatTool $catTool)) { if (-not $files.Contains($f)) { $files.Add($f) } } }
+    }
+    foreach ($p in @($Tool.PortableFiles)) { if ($p -and -not $files.Contains([string]$p)) { $files.Add([string]$p) } }
+    [pscustomobject]@{ Steps = $steps.ToArray(); Files = $files.ToArray() }
+}
+
+function Format-RaRemovalPlan {
+    param([Parameter(Mandatory)]$Plan)
+    $parts = @()
+    foreach ($s in @($Plan.Steps)) {
+        if ($s.Command) { $parts += ('Will run: ' + ($s.Command.FilePath + ' ' + (@($s.Command.Arguments) -join ' ')).Trim() + '.') }
+        else { $parts += "'$($s.Label)' has no trusted silent uninstaller." }
+    }
+    if (@($Plan.Files).Count -gt 0) { $parts += "Files will be moved to quarantine: $(@($Plan.Files) -join '; ')." }
+    $parts -join ' '
 }
 
 function Remove-RemoteTool {
@@ -692,27 +848,43 @@ function Remove-RemoteTool {
     if ([bool](Get-RaProp $Tool 'Trusted')) { return [pscustomobject]@{ Outcome = 'Failed'; Text = 'This is the shop tool and is never removed.'; Reboot = $false } }
     $notes = New-Object System.Collections.Generic.List[string]
     $reboot = $false
-    $baseId = ([string]$Tool.Id) -replace '-lookalike$', ''
-    $catTool = @($Catalog.Tools | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
-    $left = @(Stop-RaToolProcess -ProcessIds @($Tool.ProcessIds) -WaitMs ([math]::Min($WaitMs, 10000)) -PollMs ([math]::Min($PollMs, 250)))
+    $plan = Get-RaRemovalPlan -Tool $Tool -Catalog $Catalog
+    $expected = @{}
+    foreach ($pi in @(Get-RaProp $Tool 'ProcessInfo')) {
+        if ($pi) { $expected[[int](Get-RaProp $pi 'Id')] = @{ Path = [string](Get-RaProp $pi 'Path'); Start = [string](Get-RaProp $pi 'Start') } }
+    }
+    $skipped = New-Object System.Collections.Generic.List[string]
+    $left = @(Stop-RaToolProcess -ProcessIds @($Tool.ProcessIds) -Expected $expected -Skipped $skipped -WaitMs ([math]::Min($WaitMs, 10000)) -PollMs ([math]::Min($PollMs, 250)))
+    foreach ($sk in $skipped) { $notes.Add($sk) }
     if ($left.Count -gt 0) { $notes.Add("Still running after stop: process id(s) $($left -join ', ').") }
     foreach ($s in @($Tool.Services)) {
         if (-not (Stop-RaToolService -Name $s -WaitMs $WaitMs -PollMs $PollMs)) { $notes.Add("Service '$s' did not stop; it was set to disabled.") }
     }
-    foreach ($e in @($Tool.Entries)) {
-        $label = [string](Get-RaProp $e 'DisplayName')
-        $cmd = Get-RaUninstallCommand -Entry $e -Tool $catTool
-        if (-not $cmd) { $notes.Add("'$label' has no silent uninstaller; remove it in Settings > Apps."); continue }
+    $ranCommand = $false
+    foreach ($st in @($plan.Steps)) {
+        $label = [string]$st.Label
+        $cmd = $st.Command
+        if (-not $cmd) {
+            if (@($plan.Files).Count -eq 0) { $notes.Add("'$label' has no trusted silent uninstaller; remove it in Settings > Apps.") }
+            else { $notes.Add("'$label' has no trusted silent uninstaller; its program files are moved to quarantine instead.") }
+            continue
+        }
+        $ranCommand = $true
         $r = Invoke-Tool -FilePath $cmd.FilePath -ArgumentList @($cmd.Arguments) -TimeoutSec $TimeoutSec
-        if ($r.TimedOut) { $notes.Add("The uninstaller for '$label' did not finish within $([int]($TimeoutSec / 60)) minutes."); continue }
+        if ($r.TimedOut) { $notes.Add("The uninstaller for '$label' did not finish within $TimeoutSec seconds."); continue }
         $code = [int]$r.ExitCode
         if (@(3010, 1641) -contains $code) { $reboot = $true }
         elseif (@(0, 1605) -notcontains $code) { $notes.Add("The uninstaller for '$label' ended with exit code $code.") }
     }
-    foreach ($p in @($Tool.PortableFiles)) {
+    $quarantined = 0
+    foreach ($p in @($plan.Files)) {
         if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        try { $null = Move-ItemToQuarantine -SessionDirectory $SessionDirectory -Path $p -Reason "Remote-control program: $($Tool.Name)" }
-        catch { $notes.Add("Could not move '$p' to quarantine: $($_.Exception.Message)") }
+        $q = $null
+        try { $q = Move-ItemToQuarantine -SessionDirectory $SessionDirectory -Path $p -Reason "Remote-control program: $($Tool.Name)" }
+        catch { $notes.Add("Could not move '$p' to quarantine: $($_.Exception.Message)"); continue }
+        $quarantined++
+        $me = [string](Get-RaProp $q 'manifestError')
+        if ($me) { $notes.Add("Moved '$p' to $($q.quarantined) but the quarantine manifest was not updated: $me") }
     }
     # Ruling 24: entries, services, processes and portable files count; leftover tasks and Run entries are listed.
     $still = @(Get-RemoteAccessTool -Catalog $Catalog | Where-Object { $_.Id -eq $Tool.Id })
@@ -728,7 +900,7 @@ function Remove-RemoteTool {
             $outcome = 'Failed'
             $notes.Add("Still present: $(@($active | Select-Object -First 3 | ForEach-Object { "$($_.Source) $($_.Path)" }) -join '; ').")
         }
-    }
+    } elseif ($quarantined -gt 0 -and -not $ranCommand) { $notes.Add('Removed by quarantine.') }
     [pscustomobject]@{ Outcome = $outcome; Text = ($notes -join ' '); Reboot = $reboot }
 }
 
@@ -750,7 +922,9 @@ function Invoke-RemoteToolRemoval {
             $rec.decision = 'not-asked'
             $rec.outcome = 'NotRemoved'
         } else {
-            $q = 'Remove remote-control program: {0}? Uninstalling cannot be undone; portable copies are moved to quarantine.' -f (Format-RemoteAccessTool -Tool $t)
+            $planText = ''
+            try { $planText = Format-RaRemovalPlan -Plan (Get-RaRemovalPlan -Tool $t -Catalog $Catalog) } catch { $planText = '' }
+            $q = ('Remove remote-control program: {0}? {1} Uninstalling cannot be undone; portable copies are moved to quarantine.' -f (Format-RemoteAccessTool -Tool $t), $planText).Replace('?  ', '? ')
             $ok = $false
             try { $ok = [bool](& $Confirm $q) } catch { $ok = $false }
             if ($ok) { $rec.decision = 'approved'; $rec.outcome = ''; $chosen += $t }
