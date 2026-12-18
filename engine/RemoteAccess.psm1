@@ -564,4 +564,250 @@ function Format-RemoteAccessTool {
     $parts -join '; '
 }
 
-Export-ModuleMember -Function Get-RemoteToolCatalogPath, Read-RemoteToolCatalog, Test-RaLike, Get-RaSignerName, Find-RemoteToolMatch, Split-RaCommandLine, Clear-RaFactsCache, Get-RaFileFacts, Get-RaCachedFacts, Get-RaService, Get-RaProcess, Get-RaScheduledTask, Get-RaStartupEntry, Get-RaUserProfile, Get-RaUserFolder, Get-RaPortableCandidate, Find-RemoteAccessHit, Get-RemoteAccessTool, Format-RemoteAccessTool
+# ---- Removal (changes the PC; only tools the technician ticked) ----
+
+function Read-RemoteAccessState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SessionDirectory)
+    $st = @{ asked = $false; unattended = $false; tools = @{} }
+    $p = Join-Path $SessionDirectory 'remote-access.json'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $st }
+    $doc = $null
+    try { $doc = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $st }
+    if ($null -eq $doc) { return $st }
+    $st.asked = [bool](Get-RaProp $doc 'asked')
+    $st.unattended = [bool](Get-RaProp $doc 'unattended')
+    $tools = Get-RaProp $doc 'tools'
+    if ($tools) {
+        foreach ($q in $tools.PSObject.Properties) {
+            $v = $q.Value
+            $st.tools[$q.Name] = @{
+                name = [string](Get-RaProp $v 'name')
+                kinds = @(@(Get-RaProp $v 'kinds') | Where-Object { $_ } | ForEach-Object { [string]$_ })
+                installDate = [string](Get-RaProp $v 'installDate'); running = [bool](Get-RaProp $v 'running')
+                decision = [string](Get-RaProp $v 'decision'); outcome = [string](Get-RaProp $v 'outcome'); text = [string](Get-RaProp $v 'text')
+            }
+        }
+    }
+    $st
+}
+
+function Save-RemoteAccessState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][hashtable]$State)
+    $doc = [ordered]@{ asked = [bool]$State.asked; unattended = [bool]$State.unattended; tools = $State.tools }
+    [IO.File]::WriteAllText((Join-Path $SessionDirectory 'remote-access.json'), (ConvertTo-Json -InputObject $doc -Depth 6), (New-Object Text.UTF8Encoding $false))
+}
+
+# Never deletes: the file is moved (renamed so it cannot be started) and recorded with its hash.
+function Move-ItemToQuarantine {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][string]$Path, [string]$Reason = '')
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "File not found: $Path" }
+    $dir = Join-Path $SessionDirectory 'quarantine'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $item = Get-Item -LiteralPath $Path -Force
+    $hash = ''
+    try { $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() } catch { $hash = '' }
+    $dest = Join-Path $dir ('{0}-{1}.quarantine' -f [guid]::NewGuid().ToString('N').Substring(0, 8), $item.Name)
+    Move-Item -LiteralPath $item.FullName -Destination $dest -ErrorAction Stop
+    $entry = [pscustomobject]([ordered]@{ original = $item.FullName; quarantined = $dest; sha256 = $hash; size = [long]$item.Length; reason = $Reason; movedAt = (Get-Date).ToString('o') })
+    $manifest = Join-Path $dir 'manifest.json'
+    $list = @()
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+        try { $list = @([IO.File]::ReadAllText($manifest, [Text.Encoding]::UTF8) | ConvertFrom-Json | ForEach-Object { $_ }) } catch { $list = @() }
+    }
+    $list += $entry
+    [IO.File]::WriteAllText($manifest, (ConvertTo-Json -InputObject @($list) -Depth 4), (New-Object Text.UTF8Encoding $false))
+    $entry
+}
+
+function ConvertTo-RaArgumentList {
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    foreach ($m in [regex]::Matches([string]$Text, '"([^"]*)"|(\S+)')) {
+        if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+    }
+}
+
+# Ruling 6: MSI product code, then the entry's quiet string, then the catalog switch; otherwise none.
+function Get-RaUninstallCommand {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Entry, $Tool = $null)
+    $quiet = [string](Get-RaProp $Entry 'QuietUninstallString')
+    $plain = [string](Get-RaProp $Entry 'UninstallString')
+    $msi = [regex]::Match("$quiet $plain", '(?i)msiexec(?:\.exe)?"?\s+.*?/[xi]\s*"?(\{[0-9A-F-]{36}\})')
+    if ($msi.Success) {
+        return [pscustomobject]@{ FilePath = 'msiexec.exe'; Arguments = @('/x', $msi.Groups[1].Value, '/qn', '/norestart'); Source = 'msi' }
+    }
+    if ($quiet.Trim()) {
+        $s = Split-RaCommandLine -CommandLine $quiet
+        return [pscustomobject]@{ FilePath = $s.Exe; Arguments = @(ConvertTo-RaArgumentList $s.Rest); Source = 'quiet' }
+    }
+    $silent = [string](Get-RaProp $Tool 'SilentArgs')
+    if ($plain.Trim() -and $silent.Trim()) {
+        $s = Split-RaCommandLine -CommandLine $plain
+        return [pscustomobject]@{ FilePath = $s.Exe; Arguments = @(ConvertTo-RaArgumentList $silent); Source = 'catalog' }
+    }
+    $null
+}
+
+function Stop-RaToolProcess {
+    [CmdletBinding()]
+    param([AllowEmptyCollection()][int[]]$ProcessIds = @(), [int]$WaitMs = 10000, [int]$PollMs = 250)
+    foreach ($id in @($ProcessIds)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    $deadline = (Get-Date).AddMilliseconds($WaitMs)
+    while ($true) {
+        $left = @(@($ProcessIds) | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        if ($left.Count -eq 0 -or (Get-Date) -ge $deadline) { return $left }
+        Start-Sleep -Milliseconds $PollMs
+    }
+}
+
+# sc.exe returns at once; the bounded poll decides. Disabled in every case, so a failed uninstall
+# does not leave the tool starting again at the next boot.
+function Stop-RaToolService {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Name, [int]$WaitMs = 30000, [int]$PollMs = 500)
+    if (-not (Get-Service -Name $Name -ErrorAction SilentlyContinue)) { return $true }
+    $null = Invoke-Tool -FilePath 'sc.exe' -ArgumentList 'stop', $Name -TimeoutSec 60
+    $deadline = (Get-Date).AddMilliseconds($WaitMs)
+    $stopped = $false
+    while ($true) {
+        $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if (-not $s -or [string]$s.Status -eq 'Stopped') { $stopped = $true; break }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds $PollMs
+    }
+    $null = Invoke-Tool -FilePath 'sc.exe' -ArgumentList 'config', $Name, 'start=', 'disabled' -TimeoutSec 60
+    $stopped
+}
+
+function Remove-RemoteTool {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Tool, [Parameter(Mandatory)]$Catalog, [Parameter(Mandatory)][string]$SessionDirectory,
+        [int]$TimeoutSec = 600, [int]$WaitMs = 30000, [int]$PollMs = 500
+    )
+    # Shop (trusted) tools are never removed, whoever calls this.
+    if ([bool](Get-RaProp $Tool 'Trusted')) { return [pscustomobject]@{ Outcome = 'Failed'; Text = 'This is the shop tool and is never removed.'; Reboot = $false } }
+    $notes = New-Object System.Collections.Generic.List[string]
+    $reboot = $false
+    $baseId = ([string]$Tool.Id) -replace '-lookalike$', ''
+    $catTool = @($Catalog.Tools | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
+    $left = @(Stop-RaToolProcess -ProcessIds @($Tool.ProcessIds) -WaitMs ([math]::Min($WaitMs, 10000)) -PollMs ([math]::Min($PollMs, 250)))
+    if ($left.Count -gt 0) { $notes.Add("Still running after stop: process id(s) $($left -join ', ').") }
+    foreach ($s in @($Tool.Services)) {
+        if (-not (Stop-RaToolService -Name $s -WaitMs $WaitMs -PollMs $PollMs)) { $notes.Add("Service '$s' did not stop; it was set to disabled.") }
+    }
+    foreach ($e in @($Tool.Entries)) {
+        $label = [string](Get-RaProp $e 'DisplayName')
+        $cmd = Get-RaUninstallCommand -Entry $e -Tool $catTool
+        if (-not $cmd) { $notes.Add("'$label' has no silent uninstaller; remove it in Settings > Apps."); continue }
+        $r = Invoke-Tool -FilePath $cmd.FilePath -ArgumentList @($cmd.Arguments) -TimeoutSec $TimeoutSec
+        if ($r.TimedOut) { $notes.Add("The uninstaller for '$label' did not finish within $([int]($TimeoutSec / 60)) minutes."); continue }
+        $code = [int]$r.ExitCode
+        if (@(3010, 1641) -contains $code) { $reboot = $true }
+        elseif (@(0, 1605) -notcontains $code) { $notes.Add("The uninstaller for '$label' ended with exit code $code.") }
+    }
+    foreach ($p in @($Tool.PortableFiles)) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        try { $null = Move-ItemToQuarantine -SessionDirectory $SessionDirectory -Path $p -Reason "Remote-control program: $($Tool.Name)" }
+        catch { $notes.Add("Could not move '$p' to quarantine: $($_.Exception.Message)") }
+    }
+    # Ruling 24: entries, services, processes and portable files count; leftover tasks and Run entries are listed.
+    $still = @(Get-RemoteAccessTool -Catalog $Catalog | Where-Object { $_.Id -eq $Tool.Id })
+    $active = @()
+    if ($still.Count -gt 0) {
+        $active = @($still[0].Hits | Where-Object { @('Installed', 'Service', 'Process', 'Portable') -contains [string]$_.Kind })
+        foreach ($l in @($still[0].Hits | Where-Object { @('Task', 'Startup') -contains [string]$_.Kind })) { $notes.Add("Leftover $(([string]$l.Source).ToLower()): $($l.Path).") }
+    }
+    $outcome = 'Removed'
+    if ($active.Count -gt 0) {
+        if ($reboot) { $notes.Add('A restart finishes the removal.') }
+        else {
+            $outcome = 'Failed'
+            $notes.Add("Still present: $(@($active | Select-Object -First 3 | ForEach-Object { "$($_.Source) $($_.Path)" }) -join '; ').")
+        }
+    }
+    [pscustomobject]@{ Outcome = $outcome; Text = ($notes -join ' '); Reboot = $reboot }
+}
+
+function Invoke-RemoteToolRemoval {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Catalog, [Parameter(Mandatory)][string]$SessionDirectory, [Parameter(Mandatory)][scriptblock]$Confirm,
+        [switch]$Unattended, [int]$TimeoutSec = 600, [int]$WaitMs = 30000, [int]$PollMs = 500
+    )
+    $state = Read-RemoteAccessState -SessionDirectory $SessionDirectory
+    $state.asked = $true
+    $state.unattended = [bool]$Unattended
+    # Trusted (shop) tools are never offered.
+    $tools = @(Get-RemoteAccessTool -Catalog $Catalog | Where-Object { -not $_.Trusted })
+    $chosen = @()
+    foreach ($t in $tools) {
+        $rec = @{ name = [string]$t.Name; kinds = @($t.Kinds); installDate = [string]$t.InstallDate; running = [bool]$t.Running; decision = 'declined'; outcome = 'Kept'; text = '' }
+        if ($Unattended) {
+            $rec.decision = 'not-asked'
+            $rec.outcome = 'NotRemoved'
+        } else {
+            $q = 'Remove remote-control program: {0}? Uninstalling cannot be undone; portable copies are moved to quarantine.' -f (Format-RemoteAccessTool -Tool $t)
+            $ok = $false
+            try { $ok = [bool](& $Confirm $q) } catch { $ok = $false }
+            if ($ok) { $rec.decision = 'approved'; $rec.outcome = ''; $chosen += $t }
+        }
+        $state.tools[[string]$t.Id] = $rec
+    }
+    Save-RemoteAccessState -SessionDirectory $SessionDirectory -State $state
+    if ($chosen.Count -eq 0) {
+        if ($tools.Count -eq 0) { return @{ Removed = 0 } }
+        return @{ Declined = $true; Detail = 'No remote-control program was chosen for removal.' }
+    }
+    $reboot = $false
+    $removed = 0
+    foreach ($t in $chosen) {
+        $r = $null
+        try { $r = Remove-RemoteTool -Tool $t -Catalog $Catalog -SessionDirectory $SessionDirectory -TimeoutSec $TimeoutSec -WaitMs $WaitMs -PollMs $PollMs }
+        catch { $r = [pscustomobject]@{ Outcome = 'Failed'; Text = "Removal error: $($_.Exception.Message)"; Reboot = $false } }
+        $state.tools[[string]$t.Id].outcome = [string]$r.Outcome
+        $state.tools[[string]$t.Id].text = [string]$r.Text
+        if ($r.Reboot) { $reboot = $true }
+        if ($r.Outcome -eq 'Removed') { $removed++ }
+        Save-RemoteAccessState -SessionDirectory $SessionDirectory -State $state
+    }
+    @{ NeedsReboot = $reboot; Removed = $removed }
+}
+
+function Test-RemoteToolsRemoved {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Catalog, [Parameter(Mandatory)][string]$SessionDirectory)
+    $state = Read-RemoteAccessState -SessionDirectory $SessionDirectory
+    if (-not $state.asked) { return @{ Passed = $false; Detail = 'Remote-control programs have not been reviewed yet.'; Report = '' } }
+    $ids = @($state.tools.Keys | Sort-Object)
+    if ($ids.Count -eq 0) { return @{ Passed = $true; Detail = 'No remote-control program was found.'; Report = '' } }
+    $now = @(Get-RemoteAccessTool -Catalog $Catalog)
+    $approved = @($ids | Where-Object { $state.tools[$_].decision -eq 'approved' })
+    $left = @()
+    foreach ($id in $approved) {
+        $t = @($now | Where-Object { $_.Id -eq $id }) | Select-Object -First 1
+        $active = @()
+        if ($t) { $active = @($t.Hits | Where-Object { @('Installed', 'Service', 'Process', 'Portable') -contains [string]$_.Kind }) }
+        if ($active.Count -gt 0) { $left += $id; $state.tools[$id].outcome = 'Failed' } else { $state.tools[$id].outcome = 'Removed' }
+    }
+    Save-RemoteAccessState -SessionDirectory $SessionDirectory -State $state
+    $nameOf = { param($Id) [string]$state.tools[$Id].name }
+    $kept = @($ids | Where-Object { $state.tools[$_].decision -eq 'declined' })
+    $notAsked = @($ids | Where-Object { $state.tools[$_].decision -eq 'not-asked' })
+    $shop = @($now | Where-Object { $_.Trusted } | ForEach-Object { [string]$_.Name })
+    $parts = @()
+    if ($approved.Count -eq 0) { $parts += 'No remote-control program was chosen for removal.' }
+    else { $parts += "Removed $($approved.Count - $left.Count) of $($approved.Count) chosen program(s)." }
+    if ($left.Count -gt 0) { $parts += "Still present: $(@($left | ForEach-Object { "$(& $nameOf $_) ($($state.tools[$_].text))" }) -join '; ')." }
+    if ($kept.Count -gt 0) { $parts += "Kept at the technician's choice: $(@($kept | ForEach-Object { & $nameOf $_ }) -join ', ')." }
+    if ($notAsked.Count -gt 0) { $parts += "Not reviewed (unattended run): $(@($notAsked | ForEach-Object { & $nameOf $_ }) -join ', ')." }
+    if ($shop.Count -gt 0) { $parts += "Shop tool left in place: $($shop -join ', ')." }
+    $report = ''
+    if ($left.Count -gt 0) { $report = "Remote-control software that could not be removed: $(@($left | ForEach-Object { & $nameOf $_ }) -join ', '). Further service is recommended." }
+    @{ Passed = ($approved.Count -gt 0 -and $left.Count -eq 0); Detail = ($parts -join ' '); Report = $report }
+}
+
+Export-ModuleMember -Function Get-RemoteToolCatalogPath, Read-RemoteToolCatalog, Test-RaLike, Get-RaSignerName, Find-RemoteToolMatch, Split-RaCommandLine, Clear-RaFactsCache, Get-RaFileFacts, Get-RaCachedFacts, Get-RaService, Get-RaProcess, Get-RaScheduledTask, Get-RaStartupEntry, Get-RaUserProfile, Get-RaUserFolder, Get-RaPortableCandidate, Find-RemoteAccessHit, Get-RemoteAccessTool, Format-RemoteAccessTool, Read-RemoteAccessState, Save-RemoteAccessState, Move-ItemToQuarantine, ConvertTo-RaArgumentList, Get-RaUninstallCommand, Stop-RaToolProcess, Stop-RaToolService, Remove-RemoteTool, Invoke-RemoteToolRemoval, Test-RemoteToolsRemoved
