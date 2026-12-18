@@ -34,6 +34,9 @@
     "Update.Apps": {
       "Repair winget": 15,
       "Choose and update apps": 20
+    },
+    "Security.RemoteAccess": {
+      "Choose and remove remote-control programs": 20
     }
   }
 }

@@ -1,0 +1,115 @@
+# End to end: the real Security.RemoteAccess fix under the real Invoke-Fix. No remote tool is ever run:
+# the scan, uninstallers and services are mocked.
+BeforeAll {
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\Common.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\FixLibrary.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\RemoteAccess.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\FixRunner.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\..\engine\CustomerReport.psm1') -Force
+    $script:fix = Test-FixDefinition (& (Join-Path $PSScriptRoot '..\..\fixes\Security.RemoteAccess.ps1'))
+    function New-Dir { $d = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $d | Out-Null; $d }
+    function Get-StatusText { param($Result) & (Get-Module CustomerReport) { param($x) Get-CustomerStatusText $x } $Result }
+    function New-AnyDesk { param($Exe)
+        $exe = $Exe
+        $script:entry = [pscustomobject]@{ Kind = 'Installed'; Scope = 'Machine'; Source = 'Uninstall entry'; Path = 'HKLM\x\AnyDesk'; DisplayName = 'AnyDesk'
+            UninstallString = ('"{0}" --uninstall' -f $exe); QuietUninstallString = '' }
+        $script:anydesk = [pscustomobject]@{ Id = 'anydesk'; Name = 'AnyDesk'; Trusted = $false; Kinds = @('Installed', 'Service'); InstallDate = '2026-12-10'; Running = $true
+            Signer = 'AnyDesk Software GmbH'; Entries = @($script:entry); Services = @('AnyDesk'); ProcessIds = @(); PortableFiles = @(); Evidence = @('Uninstall entry: display name ''AnyDesk'' (HKLM\x\AnyDesk)')
+            Hits = @($script:entry, [pscustomobject]@{ Kind = 'Service'; Source = 'Service'; Path = $exe; ServiceName = 'AnyDesk' }) }
+    }
+    $script:kaseya = [pscustomobject]@{ Id = 'kaseya'; Name = 'Kaseya agent'; Trusted = $true; Kinds = @('Service'); InstallDate = ''; Running = $true; Signer = ''
+        Entries = @(); Services = @('Kaseya Agent'); ProcessIds = @(); PortableFiles = @(); Evidence = @(); Hits = @([pscustomobject]@{ Kind = 'Service'; Source = 'Service'; Path = 'C:\k\AgentMon.exe'; ServiceName = 'Kaseya Agent' }) }
+}
+
+Describe 'Security.RemoteAccess under Invoke-Fix' {
+    BeforeEach {
+        $script:dir = New-Dir
+        # A real (empty) file inside TestDrive stands for the uninstaller; Get-RaFileFacts says it is validly signed by the vendor.
+        $adDir = Join-Path $script:dir 'AnyDesk'
+        New-Item -ItemType Directory -Path $adDir | Out-Null
+        $adExe = Join-Path $adDir 'AnyDesk.exe'
+        Set-Content -LiteralPath $adExe -Value 'x'
+        New-AnyDesk -Exe $adExe
+        $script:present = $true
+        $script:exit = 0
+        $script:asked = New-Object System.Collections.Generic.List[string]
+        $script:answer = $true
+        $script:ctx = @{
+            SessionDirectory = $script:dir; TestInternet = { $true }; Unattended = $false
+            Confirm = { param($m) $script:asked.Add($m); $script:answer }
+            ServiceWaitMs = 200; ServicePollMs = 10
+        }
+        $script:scan = { $list = @($script:kaseya); if ($script:present) { $list += $script:anydesk }; $list }
+        # Detect and Snapshot (caller scope) and the removal round and Verify (inside the module) see the same PC.
+        Mock Get-RemoteAccessTool { & $script:scan }
+        Mock Get-RemoteAccessTool -ModuleName RemoteAccess { & $script:scan }
+        Mock New-Snapshot -ModuleName FixRunner { Join-Path $TestDrive 'manifest.json' }
+        Mock Restore-Snapshot -ModuleName FixRunner { [pscustomobject]@{ Success = $true; Errors = @() } }
+        Mock Get-Service -ModuleName RemoteAccess { [pscustomobject]@{ Name = $Name; Status = 'Stopped' } }
+        Mock Invoke-Tool -ModuleName RemoteAccess {
+            if ($FilePath -like '*AnyDesk.exe' -and $script:exit -eq 0) { $script:present = $false }
+            [pscustomobject]@{ ExitCode = $script:exit; Output = ''; TimedOut = $false }
+        }
+        Mock Invoke-Tool { throw 'nothing runs outside the module' }
+        Mock Stop-Process -ModuleName RemoteAccess { }
+        Mock Get-RaFileFacts -ModuleName RemoteAccess { [pscustomobject]@{ Product = 'AnyDesk'; OriginalName = 'AnyDesk.exe'; Signer = 'AnyDesk Software GmbH'; SignatureStatus = 'Valid' } }
+        Mock Move-ItemToQuarantine -ModuleName RemoteAccess { throw 'no portable copy in these scenarios' }
+    }
+
+    It 'removes an approved tool and ends Fixed; the shop tool is never asked about' {
+        $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $r.Status | Should -Be 'Fixed'
+        @($r.Steps | ForEach-Object { "$($_.Name)=$($_.Status)" }) | Should -Be @('Choose and remove remote-control programs=Completed')
+        $script:asked.Count | Should -Be 1
+        $script:asked[0] | Should -Match 'AnyDesk'
+        $script:asked[0] | Should -Not -Match 'Kaseya'
+        $r.Message | Should -Match 'Removed 1 of 1'
+        $r.Message | Should -Match 'Shop tool left in place: Kaseya agent'
+        Get-StatusText $r | Should -Be 'Completed'
+        Should -Invoke New-Snapshot -ModuleName FixRunner -Times 1 -ParameterFilter { @($Items | ForEach-Object { $_.Name }) -contains 'AnyDesk' -and @($Items | ForEach-Object { $_.Name }) -notcontains 'Kaseya Agent' }
+    }
+    It 'ends declined when the technician keeps the tool' {
+        $script:answer = $false
+        $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $r.Status | Should -Be 'Skipped'
+        $r.Message | Should -Be 'Not approved by technician.'
+        Get-StatusText $r | Should -Be 'Not performed - declined by technician'
+        (Read-RemoteAccessState -SessionDirectory $script:dir).tools['anydesk'].outcome | Should -Be 'Kept'
+    }
+    It 'asks nothing and changes nothing under -Yes' {
+        $script:ctx.Unattended = $true
+        $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $r.Status | Should -Be 'Skipped'
+        $script:asked.Count | Should -Be 0
+        Should -Invoke Invoke-Tool -ModuleName RemoteAccess -Times 0
+        (Read-RemoteAccessState -SessionDirectory $script:dir).tools['anydesk'].decision | Should -Be 'not-asked'
+    }
+    It 'fails with a customer note when the uninstaller fails' {
+        $script:exit = 1603
+        $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $r.Status | Should -Be 'Failed'
+        $r.ReportNote | Should -Be 'Remote-control software that could not be removed: AnyDesk. Further service is recommended.'
+        $r.Message | Should -Match 'exit code 1603'
+        Get-StatusText $r | Should -Be 'Could not be completed - see recommendations below'
+    }
+    It 'is not needed when only the shop tool is present' {
+        $script:present = $false
+        $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $r.Status | Should -Be 'NotNeeded'
+        $r.Message | Should -Match 'Shop tool left in place: Kaseya agent'
+        $script:asked.Count | Should -Be 0
+    }
+    It 'defers Verify on a 3010 exit: PendingReboot, never reported as not removed' {
+        $script:exit = 3010
+        $r = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $r.Status | Should -Be 'PendingReboot'
+        $r.Message | Should -Not -Match 'could not be removed|Still present'
+        $r.ReportNote | Should -BeNullOrEmpty
+    }
+    It 'never offers a trusted Kaseya summary to Confirm when it is the only tool' {
+        $script:present = $false
+        $null = Invoke-Fix -Fix $script:fix -Context $script:ctx
+        $script:asked.Count | Should -Be 0
+        @($script:asked | Where-Object { $_ -match 'Kaseya' }).Count | Should -Be 0
+    }
+}
