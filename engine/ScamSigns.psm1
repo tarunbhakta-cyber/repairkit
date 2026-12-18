@@ -845,7 +845,7 @@ function Read-ScamCheckState {
     if ($items) {
         foreach ($q in $items.PSObject.Properties) {
             $rec = @{}
-            foreach ($f in 'rule', 'title', 'action', 'decision', 'outcome', 'text', 'doneText', 'reportText') { $rec[$f] = [string](Get-ScamProp $q.Value $f) }
+            foreach ($f in 'rule', 'title', 'action', 'decision', 'outcome', 'runOutcome', 'text', 'doneText', 'reportText') { $rec[$f] = [string](Get-ScamProp $q.Value $f) }
             $st.items[$q.Name] = $rec
         }
     }
@@ -930,10 +930,16 @@ function Disable-ScamHostsLine {
     }
     $bytes = @($enc.GetPreamble()) + @($enc.GetBytes($sb.ToString()))
     $tmp = "$Path.tmp"
+    $attrs = $fi.Attributes
     [IO.File]::WriteAllBytes($tmp, [byte[]]$bytes)
-    try { Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop }
-    catch {
+    try {
+        # A read-only hosts file blocks the replace: clear the flag for the move, then put the original attributes back.
+        if ([int]($attrs -band [IO.FileAttributes]::ReadOnly) -ne 0) { [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly))) }
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+        [IO.File]::SetAttributes($Path, $attrs)
+    } catch {
         try { [IO.File]::Delete($tmp) } catch { $null = $_ }
+        try { if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::SetAttributes($Path, $attrs) } } catch { $null = $_ }
         throw
     }
 }
@@ -955,7 +961,7 @@ function Get-ScamFirewallRuleDetail {
     } catch { $null = $_ }
     try { $remAddr = (@(@($rule | Get-NetFirewallAddressFilter -ErrorAction Stop)[0].RemoteAddress) -join ',') } catch { $remAddr = '' }
     [pscustomobject]@{
-        Name = [string]$Name; DisplayName = [string]$rule.DisplayName; Direction = [string]$rule.Direction; Action = [string]$rule.Action; Profile = [string]$rule.Profile
+        Name = [string](Get-ScamProp $rule 'Name'); DisplayName = [string]$rule.DisplayName; Direction = [string]$rule.Direction; Action = [string]$rule.Action; Profile = [string]$rule.Profile
         Enabled = [string](Get-ScamProp $rule 'Enabled'); Group = [string](Get-ScamProp $rule 'Group'); Description = [string](Get-ScamProp $rule 'Description')
         Program = $prog; Protocol = $proto; LocalPorts = $ports; RemotePorts = $remPorts; RemoteAddress = $remAddr
     }
@@ -973,7 +979,12 @@ function Remove-ScamFirewallRule {
     $file = Join-Path $dir 'firewall-rules.json'
     $list = @()
     if (Test-Path -LiteralPath $file -PathType Leaf) {
-        try { $list = @([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json | ForEach-Object { $_ }) } catch { $list = @() }
+        try { $list = @([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json | ForEach-Object { $_ }) }
+        catch {
+            # Keep the unreadable file for the technician instead of overwriting it.
+            Move-Item -LiteralPath $file -Destination (Join-Path $dir ('firewall-rules.corrupt-{0}.json' -f (Get-Date).ToString('yyyyMMddHHmmss'))) -Force -ErrorAction Stop
+            $list = @()
+        }
     }
     $rec = [ordered]@{ name = $Name; removedAt = (Get-Date).ToString('o') }
     foreach ($pr in $rule.PSObject.Properties) {
@@ -1035,7 +1046,7 @@ function Invoke-ScamSignAction {
     $approved = 0
     foreach ($s in @(Get-ScamSign -Catalog $Catalog -Days $Days)) {
         $action = [string](Get-ScamProp $s 'Action')
-        $rec = @{ rule = [string]$s.Rule; title = [string]$s.Title; action = $action; decision = 'report'; outcome = 'ReportOnly'; text = ''; doneText = [string]$s.DoneText; reportText = [string]$s.ReportText }
+        $rec = @{ rule = [string]$s.Rule; title = [string]$s.Title; action = $action; decision = 'report'; outcome = 'ReportOnly'; runOutcome = ''; text = ''; doneText = [string]$s.DoneText; reportText = [string]$s.ReportText }
         # Report-only signs (no action) are never offered.
         if ($action) {
             $actionable++
@@ -1047,17 +1058,19 @@ function Invoke-ScamSignAction {
                 if ($ok) {
                     $approved++
                     $rec.decision = 'approved'
-                    try { Invoke-ScamAction -Sign $s -SessionDirectory $SessionDirectory; $rec.outcome = 'Done' }
-                    catch { $rec.outcome = 'Failed'; $rec.text = $_.Exception.Message }
+                    try { Invoke-ScamAction -Sign $s -SessionDirectory $SessionDirectory; $rec.outcome = 'Done'; $rec.runOutcome = 'Done' }
+                    catch { $rec.outcome = 'Failed'; $rec.runOutcome = 'Failed'; $rec.text = $_.Exception.Message }
                 } else {
                     $rec.decision = 'declined'; $rec.outcome = 'Kept'
                 }
             }
         }
         $state.items[[string]$s.Key] = $rec
-        Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state
+        # A state-file problem must never stop the round half way (the engine would roll back a part-done fix): note it and go on.
+        try { Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state }
+        catch { $rec.text = (($rec.text + ' State not saved: ' + $_.Exception.Message).Trim()) }
     }
-    Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state
+    try { Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state } catch { $null = $_ }
     if ($actionable -gt 0 -and $approved -eq 0) { return @{ Declined = $true; Detail = 'No change was chosen.' } }
     @{ Done = $approved }
 }
@@ -1068,17 +1081,35 @@ function Test-ScamSignsResolved {
     $state = Read-ScamCheckState -SessionDirectory $SessionDirectory
     if (-not $state.asked) { return @{ Passed = $false; Detail = 'Scam signs have not been reviewed yet.'; Report = '' } }
     $now = @{}
-    foreach ($s in @(Get-ScamSign -Catalog $Catalog -Days $Days)) { $now[[string]$s.Key] = $true }
+    $checkErrors = @{}
+    foreach ($s in @(Get-ScamSign -Catalog $Catalog -Days $Days)) {
+        $now[[string]$s.Key] = $true
+        if ([string]$s.Rule -eq 'check-error') { $checkErrors[[string]$s.Target] = $true }
+    }
     $keys = @($state.items.Keys | Sort-Object)
     $approved = @($keys | Where-Object { $state.items[$_].decision -eq 'approved' })
     $failed = @()
+    # Which scan rule reports each kind of sign; a rule that threw in this re-scan leaves a check-error sign named after it.
+    $checkOf = @{ rdp = 'remote-settings'; 'remote-assistance' = 'remote-settings'; 'firewall-rule' = 'firewall' }
     foreach ($k in $approved) {
-        if ($now.ContainsKey($k)) {
+        $it = $state.items[$k]
+        $check = [string]$it.rule
+        if ($checkOf.ContainsKey($check)) { $check = $checkOf[$check] }
+        if ($it.runOutcome -eq 'Failed') {
+            # The change itself failed: a missing sign afterwards never turns that into success.
             $failed += $k
-            $state.items[$k].outcome = 'Failed'
-            if (-not $state.items[$k].text) { $state.items[$k].text = 'still present after the change' }
+            $it.outcome = 'Failed'
+            if (-not $it.text) { $it.text = 'the change did not succeed' }
+        } elseif ($now.ContainsKey($k)) {
+            $failed += $k
+            $it.outcome = 'Failed'
+            if (-not $it.text) { $it.text = 'still present after the change' }
+        } elseif ($checkErrors.ContainsKey($check)) {
+            $failed += $k
+            $it.outcome = 'Failed'
+            $it.text = 'could not be checked afterwards'
         } else {
-            $state.items[$k].outcome = 'Done'
+            $it.outcome = 'Done'
         }
     }
     Save-ScamCheckState -SessionDirectory $SessionDirectory -State $state

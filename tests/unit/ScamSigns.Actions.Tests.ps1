@@ -116,6 +116,38 @@ Describe 'Invoke-ScamAction' {
         { Invoke-ScamAction -Sign (New-Sign 'firewall-rule' 'RemoveFirewallRule' '*') -SessionDirectory $script:dir } | Should -Throw '*wildcard*'
         Should -Invoke Remove-NetFirewallRule -ModuleName ScamSigns -Times 0
     }
+    It 'keeps a read-only hosts file read-only after the change' {
+        $h = Join-Path $script:dir 'hosts'
+        $script:h = $h
+        [IO.File]::WriteAllLines($h, [string[]]@('127.0.0.1 localhost', '0.0.0.0 www.malwarebytes.com'), [Text.Encoding]::Default)
+        [IO.File]::SetAttributes($h, [IO.FileAttributes]::ReadOnly)
+        Mock Get-ScamHostsPath -ModuleName ScamSigns { $script:h }
+        try {
+            Invoke-ScamAction -Sign (New-Sign 'hosts' 'RemoveHostsEntry' '0.0.0.0 www.malwarebytes.com') -SessionDirectory $script:dir
+            ([int]([IO.File]::GetAttributes($h) -band [IO.FileAttributes]::ReadOnly)) | Should -Not -Be 0
+            [IO.File]::ReadAllText($h) | Should -Match '# Disabled'
+        } finally { [IO.File]::SetAttributes($h, [IO.FileAttributes]::Normal) }
+    }
+    It 'keeps an unreadable firewall-rules.json instead of overwriting it' {
+        Mock Get-ScamFirewallRuleDetail -ModuleName ScamSigns { [pscustomobject]@{ Name = 'R1'; DisplayName = 'AnyDesk'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; Program = 'x.exe'; LocalPorts = 'Any' } }
+        Mock Remove-NetFirewallRule -ModuleName ScamSigns { }
+        $q = Join-Path $script:dir 'quarantine'
+        New-Item -ItemType Directory -Path $q | Out-Null
+        [IO.File]::WriteAllText((Join-Path $q 'firewall-rules.json'), '{ not json')
+        Invoke-ScamAction -Sign (New-Sign 'firewall-rule' 'RemoveFirewallRule' 'R1') -SessionDirectory $script:dir
+        @(Get-ChildItem -LiteralPath $q -Filter 'firewall-rules.corrupt-*.json').Count | Should -Be 1
+        @([IO.File]::ReadAllText((Join-Path $q 'firewall-rules.json')) | ConvertFrom-Json | ForEach-Object { $_ })[0].name | Should -Be 'R1'
+    }
+    It 'refuses when the rule found is not the one named' {
+        Mock Get-ScamFirewallRuleDetail -ModuleName ScamSigns { [pscustomobject]@{ Name = 'Other'; DisplayName = 'x'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; Program = ''; LocalPorts = '' } }
+        Mock Remove-NetFirewallRule -ModuleName ScamSigns { }
+        { Invoke-ScamAction -Sign (New-Sign 'firewall-rule' 'RemoveFirewallRule' 'R1') -SessionDirectory $script:dir } | Should -Throw '*not the one named*'
+        Should -Invoke Remove-NetFirewallRule -ModuleName ScamSigns -Times 0
+    }
+    It 'takes the rule name from the rule that was found' {
+        Mock Get-NetFirewallRule -ModuleName ScamSigns { [pscustomobject]@{ Name = 'Real-Name'; DisplayName = 'x'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any' } }
+        (Get-ScamFirewallRuleDetail -Name 'R1').Name | Should -Be 'Real-Name'
+    }
     It 'refuses an unknown action' {
         { Invoke-ScamAction -Sign (New-Sign 'x' 'FormatDisk' 'c') -SessionDirectory $script:dir } | Should -Throw '*Unknown action*'
     }
@@ -173,6 +205,29 @@ Describe 'Invoke-ScamSignAction and Test-ScamSignsResolved' {
         $v.Detail | Should -Match 'Undid 1 of 1'
         $v.Detail | Should -Match 'To review: Title bitlocker-recent'
         $v.Report | Should -Be ''
+    }
+    It 'fails Verify when the action failed even though the sign is gone afterwards' {
+        Mock Invoke-ScamAction -ModuleName ScamSigns { throw 'access denied' }
+        $null = Invoke-ScamSignAction -Catalog $script:cat -SessionDirectory $script:dir -Confirm $script:confirm
+        $script:signs = @($script:signs | Where-Object { $_.Rule -ne 'rdp' })
+        $v = Test-ScamSignsResolved -Catalog $script:cat -SessionDirectory $script:dir
+        $v.Passed | Should -BeFalse
+        $v.Report | Should -Be 'Some settings left by the scam could not be undone. Further service is recommended.'
+        (Read-ScamCheckState -SessionDirectory $script:dir).items['rdp|rdp'].outcome | Should -Be 'Failed'
+    }
+    It 'does not pass Verify when the rule that finds the sign could not run' {
+        $null = Invoke-ScamSignAction -Catalog $script:cat -SessionDirectory $script:dir -Confirm $script:confirm
+        $script:signs = @((New-Sign 'check-error' '' 'remote-settings' -Severity 'Info'))
+        $v = Test-ScamSignsResolved -Catalog $script:cat -SessionDirectory $script:dir
+        $v.Passed | Should -BeFalse
+        $v.Detail | Should -Match 'could not be checked'
+        $v.Report | Should -Be 'Some settings left by the scam could not be undone. Further service is recommended.'
+    }
+    It 'does not stop the round when the state file cannot be saved' {
+        Mock Save-ScamCheckState -ModuleName ScamSigns { throw 'disk full' }
+        $r = Invoke-ScamSignAction -Catalog $script:cat -SessionDirectory $script:dir -Confirm $script:confirm
+        $r.Done | Should -Be 1
+        @($script:done) | Should -Be @('DisableRdp')
     }
     It 'fails Verify when the approved sign is still there' {
         $null = Invoke-ScamSignAction -Catalog $script:cat -SessionDirectory $script:dir -Confirm $script:confirm
